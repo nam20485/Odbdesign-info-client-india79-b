@@ -12,15 +12,15 @@ public sealed record PartInfo(string Name, int UsageCount);
 
 /// <summary>A drill tool definition read from a step's tools file.</summary>
 /// <param name="ToolNumber">The tool number.</param>
-/// <param name="DrillSizeMm">The drill bit size in millimeters.</param>
-/// <param name="FinishSizeMm">The finished hole size in millimeters.</param>
-/// <param name="ToolType">The canonical tool type name (PLATED, NON_PLATED, VIA).</param>
+/// <param name="DrillSizeMm">The drill tool size (DRILL_SIZE) in millimeters; null when the tools file does not set one.</param>
+/// <param name="FinishSizeMm">The finished hole size (FINISH_SIZE) in millimeters; null when the tools file does not set one.</param>
+/// <param name="ToolType">The tool type as the generated enum member name (Plated, NonPlated, Via; UnknownType when the tools file sets none).</param>
 /// <param name="IsPlated">Whether the tool drills plated holes.</param>
 /// <param name="Units">The raw unit name from the tools file header.</param>
 public sealed record DrillToolInfo(
     int ToolNumber,
-    double DrillSizeMm,
-    double FinishSizeMm,
+    double? DrillSizeMm,
+    double? FinishSizeMm,
     string ToolType,
     bool IsPlated,
     string Units);
@@ -173,6 +173,17 @@ public class ProductModelReader
             .ToList();
     }
 
+    /// <summary>
+    /// Converts a tool size from the tools file's units to millimeters. Both sizes
+    /// arrive with -1 for "not set" (the spec's sentinel for FINISH_SIZE, and the
+    /// server's for an absent DRILL_SIZE), so only a present, non-negative value is
+    /// a size; anything else stays null rather than becoming a negative millimeter value.
+    /// </summary>
+    private static double? ScaleSizeToMm(bool isSet, double size, float scale)
+    {
+        return isSet && size >= 0 ? size * scale : null;
+    }
+
     private static List<DrillToolInfo> BuildDrillTools(StepDirectory stepDir)
     {
         var tools = new List<DrillToolInfo>();
@@ -190,8 +201,8 @@ public class ProductModelReader
                 var type = record.Type;
                 tools.Add(new DrillToolInfo(
                     (int)record.Num,
-                    record.DrillSize * scale,
-                    record.FinishSize * scale,
+                    ScaleSizeToMm(record.HasDrillSize, record.DrillSize, scale),
+                    ScaleSizeToMm(record.HasFinishSize, record.FinishSize, scale),
                     type.ToString(),
                     // Via tools drill plated via holes: only NonPlated is unplated.
                     type != ToolsFile.Types.ToolType.NonPlated,

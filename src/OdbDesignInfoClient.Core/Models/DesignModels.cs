@@ -239,9 +239,10 @@ public record DrillTool
     public int ToolNumber { get; init; }
 
     /// <summary>
-    /// Gets or sets the drill diameter.
+    /// Gets or sets the drill tool size in millimeters; null when the tools file
+    /// does not set DRILL_SIZE.
     /// </summary>
-    public double Diameter { get; init; }
+    public double? Diameter { get; init; }
 
     /// <summary>
     /// Gets or sets the drill shape.

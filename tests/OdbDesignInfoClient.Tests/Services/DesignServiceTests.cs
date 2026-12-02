@@ -542,10 +542,29 @@ public class DesignServiceTests
         // Assert - map iteration order must not leak: tools sort by tool number
         Assert.Equal(2, result.Count);
         Assert.Equal(1, result[0].ToolNumber);
-        Assert.Equal(0.5, result[0].Diameter, 3);
+        Assert.Equal(0.5, result[0].Diameter!.Value, 3);
         Assert.True(result[0].IsPlated);
         Assert.Equal(2, result[1].ToolNumber);
         Assert.False(result[1].IsPlated);
+    }
+
+    [Fact]
+    public async Task GetDrillToolsAsync_LeavesDiameterNull_WhenDrillSizeIsUnset()
+    {
+        // Arrange - the server's "not set" sentinel on tool 1's DRILL_SIZE; tool 2 keeps a real size
+        var design = CreateDesignWithProductModel();
+        var toolRecords = design.FileModel.StepsByName["step"].LayersByName["drill"].Tools.Tools;
+        toolRecords.Single(t => t.Num == 1).DrillSize = -1;
+        _mockGrpcClient.Setup(x => x.IsAvailable).Returns(true);
+        _mockGrpcClient.Setup(x => x.GetDesignAsync("design-1", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(design);
+
+        // Act
+        var result = await _sut.GetDrillToolsAsync("design-1", "step");
+
+        // Assert - no -1.000 mm diameter reaches the tab; a set size still maps through
+        Assert.Null(result.Single(t => t.ToolNumber == 1).Diameter);
+        Assert.Equal(0.8, result.Single(t => t.ToolNumber == 2).Diameter!.Value, 3);
     }
 
     [Fact]

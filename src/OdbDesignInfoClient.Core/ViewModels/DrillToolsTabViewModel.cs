@@ -116,7 +116,7 @@ public partial class DrillToolRowViewModel : ObservableObject
     private int _toolNumber;
 
     [ObservableProperty]
-    private double _diameter;
+    private double? _diameter;
 
     [ObservableProperty]
     private string _shape = "Round";

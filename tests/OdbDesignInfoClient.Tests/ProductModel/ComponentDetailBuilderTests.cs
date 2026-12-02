@@ -539,25 +539,25 @@ public class ComponentDetailBuilderTests
     {
         var design = CreateSyntheticDesign(CreateConnectivity());
         var tools = new ToolsFile { Units = "mm" };
-        tools.Tools[1] = new ToolsFile.Types.ToolsRecord
+        tools.Tools.Add(new ToolsFile.Types.Tool
         {
-            ToolNum = 1,
-            Type = ToolsFile.Types.ToolsRecord.Types.Type.Plated,
+            Num = 1,
+            Type = ToolsFile.Types.ToolType.Plated,
             DrillSize = 0.3,
-        };
-        tools.Tools[2] = new ToolsFile.Types.ToolsRecord
+        });
+        tools.Tools.Add(new ToolsFile.Types.Tool
         {
-            ToolNum = 2,
-            Type = ToolsFile.Types.ToolsRecord.Types.Type.NonPlated,
+            Num = 2,
+            Type = ToolsFile.Types.ToolType.NonPlated,
             DrillSize = 0.5,
-        };
-        tools.Tools[3] = new ToolsFile.Types.ToolsRecord
+        });
+        tools.Tools.Add(new ToolsFile.Types.Tool
         {
-            ToolNum = 3,
-            Type = ToolsFile.Types.ToolsRecord.Types.Type.Via,
+            Num = 3,
+            Type = ToolsFile.Types.ToolType.Via,
             DrillSize = 0.2,
-        };
-        design.FileModel.StepsByName["step"].LayersByName["drill"] = new LayerDirectory { ToolFile = tools };
+        });
+        design.FileModel.StepsByName["step"].LayersByName["drill"] = new LayerDirectory { Tools = tools };
 
         var model = new ProductModelReader(NullLoggerFactory.Instance).Read(design, "step");
 
@@ -566,6 +566,62 @@ public class ComponentDetailBuilderTests
         // A Via tool is a distinct enum but still drills a plated via hole —
         // only NonPlated may report unplated.
         Assert.True(model.DrillTools.Single(t => t.ToolNumber == 3).IsPlated);
+    }
+
+    [Fact]
+    public void Read_ScalesOnlySetDrillSizes_UnsetOnesStayNull()
+    {
+        // The server carries "not set" as -1 for both sizes (the spec's FINISH_SIZE
+        // sentinel, and its own for an absent DRILL_SIZE). Scaling it would surface
+        // -25.4 mm for an inch design: an unset size is null, a set one converts.
+        var design = CreateSyntheticDesign(CreateConnectivity());
+        var tools = new ToolsFile { Units = "inch" };
+        tools.Tools.Add(new ToolsFile.Types.Tool
+        {
+            Num = 1,
+            Type = ToolsFile.Types.ToolType.Plated,
+            FinishSize = -1,
+            DrillSize = -1,
+        });
+        tools.Tools.Add(new ToolsFile.Types.Tool
+        {
+            Num = 2,
+            Type = ToolsFile.Types.ToolType.NonPlated,
+            FinishSize = 0.5,
+            DrillSize = -1,
+        });
+        // A server that omits the fields entirely reads the same as the sentinel.
+        tools.Tools.Add(new ToolsFile.Types.Tool
+        {
+            Num = 3,
+            Type = ToolsFile.Types.ToolType.Via,
+        });
+        tools.Tools.Add(new ToolsFile.Types.Tool
+        {
+            Num = 4,
+            Type = ToolsFile.Types.ToolType.Plated,
+            FinishSize = 0.3,
+            DrillSize = 0.5,
+        });
+        design.FileModel.StepsByName["step"].LayersByName["drill"] = new LayerDirectory { Tools = tools };
+
+        var model = new ProductModelReader(NullLoggerFactory.Instance).Read(design, "step");
+
+        var sentinel = model.DrillTools.Single(t => t.ToolNumber == 1);
+        Assert.Null(sentinel.FinishSizeMm);
+        Assert.Null(sentinel.DrillSizeMm);
+
+        var finishOnly = model.DrillTools.Single(t => t.ToolNumber == 2);
+        Assert.Equal(0.5 * 25.4, finishOnly.FinishSizeMm!.Value, 3);
+        Assert.Null(finishOnly.DrillSizeMm);
+
+        var omitted = model.DrillTools.Single(t => t.ToolNumber == 3);
+        Assert.Null(omitted.FinishSizeMm);
+        Assert.Null(omitted.DrillSizeMm);
+
+        var both = model.DrillTools.Single(t => t.ToolNumber == 4);
+        Assert.Equal(0.3 * 25.4, both.FinishSizeMm!.Value, 3);
+        Assert.Equal(0.5 * 25.4, both.DrillSizeMm!.Value, 3);
     }
 
     [Fact]

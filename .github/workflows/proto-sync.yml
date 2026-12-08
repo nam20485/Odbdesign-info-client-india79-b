@@ -38,7 +38,9 @@ jobs:
       PROTO_DIR: protoc
     steps:
       - name: Checkout code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # ratchet:actions/checkout@v7.0.1
+        with:
+          persist-credentials: false   # nothing in this workflow pushes: leave no token in the checkout
       - name: Compare the vendored protos with the server's
         env:
           GH_TOKEN: ${{ github.token }}   # read-only use: the server's public compare API
@@ -50,6 +52,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # ratchet:actions/checkout@v7.0.1
+        with:
+          persist-credentials: false   # nothing in this workflow pushes: leave no token in the checkout
       - name: Run the check's own test
         run: bash scripts/check-proto-sync.selftest.sh scripts/check-proto-sync.sh

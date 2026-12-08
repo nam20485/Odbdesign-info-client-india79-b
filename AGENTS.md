@@ -231,9 +231,9 @@ The `.proto` files under `protoc/` are byte-for-byte copies of the server's and 
 
 `.github/workflows/proto-sync.yml` runs on every pull request, on every push to `main`, and once a day. It fails when a copy differs from the server's, and when `proto-sync.lock` does not name the commit the copies came from. To bring the copies up to date after the server changes a proto:
 
-1. Copy each file the failed run names, from the server commit it names.
+1. Copy each file the failed run names, from the server commit it names. Code generation is driven by the explicit list in `src/OdbDesign.ProductModel/OdbDesign.ProductModel.csproj`, not by a glob: a file the run reports as missing here needs its own `<Protobuf Include>` entry, and a file it reports as extra here is deleted here together with its entry.
 2. Build, and run the tests against the copies.
-3. Set `commit=` in `proto-sync.lock` to that commit.
+3. Set `commit=` in `proto-sync.lock` to that commit. The file holds exactly one `commit=` line; the check refuses it otherwise.
 4. Run `PROTO_DIR=protoc bash scripts/check-proto-sync.sh`, then open a pull request.
 
 ### Debugging Issues

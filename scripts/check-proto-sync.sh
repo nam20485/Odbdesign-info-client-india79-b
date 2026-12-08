@@ -396,7 +396,10 @@ if [ -n "$head_missing$head_extra$head_differ" ]; then
   if [ -z "$lock_missing$lock_extra$lock_differ" ]; then
     report - "these copies are exactly the recorded commit's protos, so the server has moved on. Copy the server's files, then set $LOCK_FILE to the commit they came from:
     commit=$head"
-  elif [ -n "$head_differ" ] && [ "$COPIES_IDENTICAL" = true ]; then
+  # this branch speaks only of differing files, so it must not fire when a file is
+  # missing or extra here (copying that file is exactly the fix), or after the
+  # server moved on (the sentence would contradict the distance report above it)
+  elif [ -n "$head_differ" ] && [ -z "$head_missing$head_extra" ] && [ "$server_moved" = false ] && [ "$COPIES_IDENTICAL" = true ]; then
     report - "the server's protos are the same at the recorded commit and at $SERVER_BRANCH, and these copies are the server's files byte for byte: their git ids differ only because this repo converts their line endings on check-in. Copying them again changes nothing. Either the server's protos get LF line endings, or this repo stops converting them on check-in (for example 'protoc/** -text' in .gitattributes)."
   elif [ "$server_moved" = true ]; then
     report - "these copies match neither the recorded commit nor $SERVER_BRANCH: they were changed here as well as on the server. Copy the server's files, then set $LOCK_FILE to the commit they came from:

@@ -91,6 +91,9 @@ write_protos "$SERVER"
 printf 'syntax = "proto3";\npackage n;\n' > "$SERVER/OdbDesignLib/protoc/na"$'\n'"me.proto"
 c10="$(commit_in c10)"   # the ordinary three and a proto whose name holds a newline
 rm "$SERVER/OdbDesignLib/protoc/na"$'\n'"me.proto"
+write_protos "$SERVER"
+printf 'syntax = "proto3";\npackage a;\nmessage A { int32 n = 5; }\n' | crlf_text > "$SERVER/OdbDesignLib/protoc/a.proto"
+c11="$(commit_in c11)"   # the ordinary three, a.proto CRLF at n=5: the server moved on from c9
 # what GitHub allows on the real server: partial clones, and fetching a commit by its id
 git -C "$SERVER" config uploadpack.allowFilter true
 git -C "$SERVER" config uploadpack.allowAnySHA1InWant true
@@ -666,6 +669,28 @@ printf 'syntax = "proto3";\npackage b;\nmessage B { string s = 2; }\n' > "$CLIEN
 PDIR="$CLIENT/repo/vendored"; run_case
 expect 1 "RESULT: OUT OF SYNC" "b.proto differs from the server's dev" "Either they were changed here"
 reject "these copies are the server's files byte for byte"
+PDIR="$CLIENT/vendored"
+
+# A byte-identical copy next to a file that was never copied here: copying that
+# file is the fix, so "copying them again changes nothing" would be untrue.
+CASE="a byte-identical CRLF copy next to a file missing here: the missing file is named"
+server_head "$c9"; mkclient "$c9"; mkrepo "$CLIENT"; mklock "$c9"
+rm "$CLIENT/repo/vendored/b.proto"
+PDIR="$CLIENT/repo/vendored"; run_case
+expect 1 "RESULT: OUT OF SYNC" "b.proto is missing here" "a file was not copied at the last sync" \
+        "the copy is the server's file, byte for byte"
+reject "these copies are the server's files byte for byte"
+PDIR="$CLIENT/vendored"
+
+# The same copy after the server moved on from the recorded commit: the
+# byte-identical diagnosis would say the server's protos are the same at both
+# commits, and the distance report just above contradicts it.
+CASE="a byte-identical copy of the moved-on server's file: the moved-on branch speaks"
+server_head "$c11"; mkclient "$c11"; mkrepo "$CLIENT"; mklock "$c9"
+PDIR="$CLIENT/repo/vendored"; run_case
+expect 1 "RESULT: OUT OF SYNC" "a.proto differs from the server's dev" "changed here as well as on the server" \
+        "its protos changed in these files since then"
+reject "these copies are the server's files byte for byte" "are the same at the recorded commit and at"
 PDIR="$CLIENT/vendored"
 
 # The other empty-difference case, where the line-endings sentence is true: an LF

@@ -69,8 +69,14 @@ cannot_run() { report - "cannot run: $*"; exit 2; }
 [ -d "$PROTO_DIR" ] || cannot_run "PROTO_DIR does not exist: $PROTO_DIR"
 command -v git >/dev/null 2>&1 || cannot_run "git is not installed"
 
+# What this run creates is removed when it ends, also where no runner cleans up.
 WORK="${RUNNER_TEMP:-}"
-[ -n "$WORK" ] || WORK="$(mktemp -d)"
+if [ -n "$WORK" ]; then
+  trap 'rm -rf "$WORK/proto-sync-server"; rm -f "$WORK"/proto-sync-clone.log "$WORK"/proto-sync.server "$WORK"/proto-sync.client' EXIT
+else
+  WORK="$(mktemp -d)"
+  trap 'rm -rf "$WORK"' EXIT
+fi
 SERVER_DIR="$WORK/proto-sync-server"
 rm -rf "$SERVER_DIR"
 
@@ -80,22 +86,29 @@ if ! {
   git -C "$SERVER_DIR" sparse-checkout set --no-cone "/$SERVER_MESSAGE_DIR/" "/$SERVER_GRPC_DIR/"
 } >"$clone_log" 2>&1; then
   sed 's/^/    /' "$clone_log" >&2
+  rm -rf "$SERVER_DIR"
   cannot_run "could not fetch $SERVER_URL at branch '$SERVER_BRANCH'"
 fi
 head="$(git -C "$SERVER_DIR" rev-parse HEAD)"
 
 # server_entries <ref>: "<client-relative path><TAB><blob id>" for every *.proto
-# the server has under its two directories at that ref
+# the server has under its two directories at that ref.
+# -z gives NUL-terminated records with the names as they are. Line records would
+# C-quote a name with a non-ASCII byte, a quote or a backslash in it, and a name
+# so wrapped no longer ends in ".proto": it would be dropped, and a proto that is
+# missing here would never be reported.
 server_entries() {
-  git -C "$SERVER_DIR" ls-tree -r "$1" -- "$SERVER_MESSAGE_DIR" "$SERVER_GRPC_DIR" 2>/dev/null | awk -F'\t' \
-    -v m="$SERVER_MESSAGE_DIR/" -v g="$SERVER_GRPC_DIR/" '
-      NF == 2 && $2 ~ /\.proto$/ {
-        split($1, meta, " ")
-        if (index($2, m) == 1) rel = substr($2, length(m) + 1)
-        else if (index($2, g) == 1) rel = "grpc/" substr($2, length(g) + 1)
-        else next
-        print rel "\t" meta[3]
-      }'
+  git -C "$SERVER_DIR" ls-tree -z -r "$1" -- "$SERVER_MESSAGE_DIR" "$SERVER_GRPC_DIR" 2>/dev/null \
+    | while IFS= read -r -d '' entry; do
+        path="${entry#*"$TAB"}"
+        case "$path" in
+          "$SERVER_MESSAGE_DIR"/*.proto) rel="${path#"$SERVER_MESSAGE_DIR"/}" ;;
+          "$SERVER_GRPC_DIR"/*.proto)   rel="grpc/${path#"$SERVER_GRPC_DIR"/}" ;;
+          *) continue ;;
+        esac
+        meta="${entry%%"$TAB"*}"   # <mode> <type> <object>
+        printf '%s\t%s\n' "$rel" "${meta##* }"
+      done
 }
 
 # server_path <client-relative path>: where the server keeps that file
@@ -186,6 +199,12 @@ distance() {  # how far the server moved on since the lock commit; never affects
     sed 's/^/    - /' <<<"$changed" >&2
   fi
 }
+
+# An empty comparison is not a verdict: if the server had no protos here, "0 files
+# match" would read as in sync. That would mean the directories moved.
+if [ -z "$(server_entries "$head")" ]; then
+  cannot_run "the server's $SERVER_BRANCH head has no .proto files under $SERVER_MESSAGE_DIR or $SERVER_GRPC_DIR"
+fi
 
 # ---- the lock -------------------------------------------------------------------------------
 

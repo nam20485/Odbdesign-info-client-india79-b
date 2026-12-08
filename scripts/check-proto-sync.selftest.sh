@@ -56,6 +56,15 @@ write_protos "$SERVER"
 rm "$SERVER/OdbDesignLib/protoc/c.proto"
 printf 'not a proto\n' > "$SERVER/README.md"
 c4="$(commit_in c4)"
+rm "$SERVER"/OdbDesignLib/protoc/*.proto "$SERVER"/OdbDesignServer/protoc/grpc/service.proto
+c5="$(commit_in c5)"   # the server has no protos at all
+# names git would C-quote in line output: a non-ASCII byte, a double quote, a backslash
+for odd in 'naïve.proto' 'a"b.proto' 'back\slash.proto'; do
+  printf 'syntax = "proto3";\n' > "$SERVER/OdbDesignLib/protoc/$odd"
+done
+c6="$(commit_in c6)"   # the server has no ordinary protos, only unusually named ones
+write_protos "$SERVER"
+c7="$(commit_in c7)"   # the ordinary three and the three unusual ones
 # what GitHub allows on the real server: partial clones, and fetching a commit by its id
 git -C "$SERVER" config uploadpack.allowFilter true
 git -C "$SERVER" config uploadpack.allowAnySHA1InWant true
@@ -66,10 +75,16 @@ mkclient() {  # <server commit>: the server's protos at that commit, vendored th
   rm -rf "$CLIENT"
   PDIR="$CLIENT/vendored"   # the plain tree is rebuilt, so it is the one under test again
   mkdir -p "$CLIENT/vendored" "$CLIENT/stage"
-  git -C "$SERVER" archive "$1" OdbDesignLib/protoc OdbDesignServer/protoc/grpc | tar -x -C "$CLIENT/stage"
-  mv "$CLIENT"/stage/OdbDesignLib/protoc/*.proto "$CLIENT/vendored/"
-  mkdir -p "$CLIENT/vendored/grpc"
-  mv "$CLIENT"/stage/OdbDesignServer/protoc/grpc/*.proto "$CLIENT/vendored/grpc/"
+  local dirs=() d
+  for d in OdbDesignLib/protoc OdbDesignServer/protoc/grpc; do
+    git -C "$SERVER" cat-file -e "$1:$d" 2>/dev/null && dirs+=("$d")
+  done
+  [ "${#dirs[@]}" -gt 0 ] && git -C "$SERVER" archive "$1" "${dirs[@]}" | tar -x -C "$CLIENT/stage"
+  if [ -d "$CLIENT/stage/OdbDesignLib/protoc" ]; then mv "$CLIENT"/stage/OdbDesignLib/protoc/*.proto "$CLIENT/vendored/"; fi
+  if [ -d "$CLIENT/stage/OdbDesignServer/protoc/grpc" ]; then
+    mkdir -p "$CLIENT/vendored/grpc"
+    mv "$CLIENT"/stage/OdbDesignServer/protoc/grpc/*.proto "$CLIENT/vendored/grpc/"
+  fi
   rm -rf "$CLIENT/stage"
 }
 
@@ -103,11 +118,16 @@ run_case() {  # runs the checker on the current fixtures; fills RC and OUT
   runs=$((runs + 1))
   local rt="$WORK/run$runs" path="$PATH" repo="" token="" fail=""
   mkdir -p "$rt"
+  LAST_RT="$rt"
   if [ -n "$API" ]; then path="$FAKEBIN:$PATH"; repo=stand-in/OdbDesign; token=stand-in; [ "$API" != fail ] || fail=1; fi
   RC=0
-  OUT="$(cd "$WORK" && env -u GITHUB_ACTIONS ${CI:+GITHUB_ACTIONS=true} RUNNER_TEMP="$rt" PATH="$path" \
-        SERVER_URL="file://$SERVER" SERVER_BRANCH=dev SERVER_REPO="$repo" GH_TOKEN="$token" STANDIN_FAIL="$fail" \
-        PROTO_DIR="$PDIR" LOCK_FILE="$LOCK" bash "$CHECK" 2>&1)" || RC=$?
+  # NOTMP: a local run, with no RUNNER_TEMP, so the check makes its own directory under TMPDIR
+  local envcmd=(env -u GITHUB_ACTIONS)
+  if [ -n "${NOTMP:-}" ]; then envcmd+=(-u RUNNER_TEMP); else envcmd+=(RUNNER_TEMP="$rt"); fi
+  [ -n "$CI" ] && envcmd+=(GITHUB_ACTIONS=true)
+  envcmd+=(TMPDIR="$rt" PATH="$path" SERVER_URL="file://$SERVER" SERVER_BRANCH=dev
+           SERVER_REPO="$repo" GH_TOKEN="$token" STANDIN_FAIL="$fail" PROTO_DIR="$PDIR" LOCK_FILE="$LOCK")
+  OUT="$(cd "$WORK" && "${envcmd[@]}" bash "$CHECK" 2>&1)" || RC=$?
 }
 
 cases=0; failures=0
@@ -199,6 +219,28 @@ printf 'syntax = "proto3";\npackage b;\nmessage B { string s = 9; }\n' > "$CLIEN
 mklock "$c1"; run_case
 expect 1 "RESULT: OUT OF SYNC" "a.proto differs" "b.proto differs" "changed here as well as on the server"
 
+CASE="server protos with names git would quote are still compared: missing here"
+server_head "$c7"; mkclient "$c1"; mklock "$c1"; run_case
+expect 1 "RESULT: OUT OF SYNC" "naïve.proto is missing here" 'a"b.proto is missing here' 'back\slash.proto is missing here'
+
+CASE="server protos with names git would quote are still compared: present here"
+server_head "$c7"; mkclient "$c7"; mklock "$c7"; run_case
+expect 0 "RESULT: IN SYNC" "6 files match"
+
+CASE="a server with only unusually named protos is compared too"
+server_head "$c6"; mkclient "$c6"; mklock "$c6"; run_case
+expect 0 "RESULT: IN SYNC" "3 files match"
+
+CASE="a local run removes the temporary directory it created"
+server_head "$c1"; mkclient "$c1"; mklock "$c1"; NOTMP=1; run_case; NOTMP=""
+expect 0 "RESULT: IN SYNC"
+cases=$((cases + 1))
+if [ -n "$(ls -A "$LAST_RT" 2>/dev/null)" ]; then
+  failures=$((failures + 1)); echo "FAIL [$CASE]: left behind: $(ls -A "$LAST_RT" | tr '\n' ' ')"
+else
+  echo "ok   [$CASE] (nothing left in the temporary directory)"
+fi
+
 CASE="the grpc service proto is compared too"
 server_head "$c1"; mkclient "$c1"
 printf 'syntax = "proto3";\nimport "a.proto";\nservice S { rpc Other(A) returns (B); }\n' \
@@ -213,6 +255,14 @@ expect 1 "RESULT: OUT OF SYNC (lock file)" "commit=$c2"
 CASE="lock file checked out with CRLF line endings"
 server_head "$c1"; mkclient "$c1"; mklock crlf "$c1"; run_case
 expect 0 "RESULT: IN SYNC"
+
+CASE="the server has no protos, and neither does this repo: not 'in sync with 0 files'"
+server_head "$c5"; rm -rf "$CLIENT"; mkdir -p "$CLIENT/vendored"; run_case
+expect 2 "cannot run: the server's dev head has no .proto files"
+
+CASE="the server has no protos, and this repo still has its copies"
+server_head "$c5"; mkclient "$c1"; run_case
+expect 2 "cannot run: the server's dev head has no .proto files"
 
 CASE="no lock file"
 server_head "$c1"; mkclient "$c1"; mklock none; run_case
@@ -233,8 +283,17 @@ cp -r "$CLIENT/vendored" "$CLIENT/repo/vendored"
 printf '*.proto text eol=lf\n' > "$CLIENT/repo/.gitattributes"
 git -C "$CLIENT/repo" add -A >/dev/null
 git -C "$CLIENT/repo" -c user.name=selftest -c user.email=selftest@example.invalid commit -q -m base >/dev/null
-# a Windows-style working copy: every line ends CRLF, the committed blob is LF
-sed -i 's/$/\r/' "$CLIENT"/repo/vendored/*.proto "$CLIENT"/repo/vendored/grpc/*.proto
+# a Windows-style working copy: every line ends CRLF, the committed blob is LF.
+# Done in bash: `sed -i` takes a different form on BSD systems, and the cases that
+# follow mean nothing unless the files really end in CR LF.
+crlf() {  # <file>
+  local line
+  { while IFS= read -r line || [ -n "$line" ]; do printf '%s\r\n' "$line"; done <"$1"; } >"$1.crlf" && mv "$1.crlf" "$1"
+}
+for f in "$CLIENT"/repo/vendored/*.proto "$CLIENT"/repo/vendored/grpc/*.proto; do crlf "$f"; done
+for f in "$CLIENT"/repo/vendored/*.proto "$CLIENT"/repo/vendored/grpc/*.proto; do
+  if ! grep -q $'\r$' "$f"; then echo "self-test: could not give $f CRLF line endings" >&2; exit 2; fi
+done
 PDIR="$CLIENT/repo/vendored"; mklock "$c1"; run_case
 expect 0 "RESULT: IN SYNC"
 

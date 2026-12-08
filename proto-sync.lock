@@ -1,0 +1,5 @@
+# The server commit this repo's vendored protos were copied from, byte for byte.
+# scripts/check-proto-sync.sh reads the "commit" line; .github/workflows/proto-sync.yml
+# fails when the copies and the server's development branch stop matching. After
+# copying the server's files in, set it to the server commit they came from.
+commit=e5c996f5a8ee517f26277fc85e918b080188bcbf

@@ -1,0 +1,55 @@
+name: Proto sync
+
+# The protos under protoc are copies of the server's (nam20485/OdbDesign).
+# This fails when they stop being byte-identical to the server's development
+# branch, so drift shows up the day the server changes a proto, not at the next
+# client release.
+#
+#   Check      compares this repo's copies with the server's, and confirms that
+#              proto-sync.lock names the commit they came from
+#   Self-test  runs the check's own test against a throwaway server, so a change
+#              that makes the check blind fails here
+#
+# When Check fails: copy in the files the run names, from the server commit it
+# names; build and test against them; put that commit into proto-sync.lock; open
+# a pull request.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "43 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROTO_DIR: protoc
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Compare the vendored protos with the server's
+        env:
+          GH_TOKEN: ${{ github.token }}   # read-only use: the server's public compare API
+        run: bash scripts/check-proto-sync.sh
+
+  self-test:
+    name: Self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Run the check's own test
+        run: bash scripts/check-proto-sync.selftest.sh scripts/check-proto-sync.sh

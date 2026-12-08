@@ -215,10 +215,26 @@ When making changes:
 ### Adding gRPC/REST Endpoints
 
 1. **REST**: Update Swagger YAML, regenerate Refit client
-2. **gRPC**: Update `.proto` files, regenerate client code
+2. **gRPC**: Sync the `.proto` files from the server (see "Vendored protos" below); the client code is generated from them at build
 3. Update service implementations to use new endpoints
 4. Add response mapping to domain models
 5. Write integration tests for new endpoints
+
+### Vendored protos
+
+The `.proto` files under `protoc/` are byte-for-byte copies of the server's and are never edited here:
+
+| Server (`nam20485/OdbDesign`, branch `development`) | Here                 |
+| --------------------------------------------------- | -------------------- |
+| `OdbDesignLib/protoc/*.proto`                       | `protoc/*.proto`     |
+| `OdbDesignServer/protoc/grpc/*.proto`               | `protoc/grpc/*.proto` |
+
+`.github/workflows/proto-sync.yml` runs on every pull request, on every push to `main`, and once a day. It fails when a copy differs from the server's, and when `proto-sync.lock` does not name the commit the copies came from. To bring the copies up to date after the server changes a proto:
+
+1. Copy each file the failed run names, from the server commit it names.
+2. Build, and run the tests against the copies.
+3. Set `commit=` in `proto-sync.lock` to that commit.
+4. Run `PROTO_DIR=protoc bash scripts/check-proto-sync.sh`, then open a pull request.
 
 ### Debugging Issues
 

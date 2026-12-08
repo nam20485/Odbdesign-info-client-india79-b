@@ -407,8 +407,11 @@ if [ -n "$head_missing$head_extra$head_differ" ]; then
   elif [ -n "$head_differ" ] && [ -z "$head_missing$head_extra" ] && [ "$COPIES_IDENTICAL" = true ]; then
     report - "these copies are the server's files byte for byte at $SERVER_BRANCH, and the server's protos have changed since the recorded commit: the lock is behind, and this repo converting their line endings on check-in is what keeps the run red. Set $LOCK_FILE to the commit they came from:
     commit=$head"
+  # the check cannot tell a local edit from copies that are the server's files as
+  # they stood at a commit between the two (telling them apart would need the
+  # commits between, which the shallow clone does not have), so it names both
   elif [ "$server_moved" = true ]; then
-    report - "these copies match neither the recorded commit nor $SERVER_BRANCH: they were changed here as well as on the server. Copy the server's files, then set $LOCK_FILE to the commit they came from:
+    report - "these copies match neither the recorded commit nor $SERVER_BRANCH. Either they were changed here, or they are the server's files as they stood at some commit between the two and the lock was not moved. Copy the server's files, then set $LOCK_FILE to the commit they came from:
     commit=$head"
   else
     report - "the server's protos are the same at the recorded commit and at $SERVER_BRANCH, and these copies match neither. Either they were changed here, or a file was not copied at the last sync. Copy the server's files, then set $LOCK_FILE to the commit they came from:

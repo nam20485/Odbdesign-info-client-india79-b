@@ -56,7 +56,8 @@ write_protos() {  # <dir> [replacement a.proto]: the three original stand-in pro
 #   c5 no protos | c6 only unusually named protos | c7 the ordinary three and the unusual ones
 #   c8 the ordinary three and a proto whose name holds a tab | c9 the ordinary three, with
 #   a.proto holding CRLF line endings | c10 the ordinary three and a proto whose name holds
-#   a newline
+#   a newline | c11 the ordinary three, a.proto CRLF at n=5 | c12 a.proto edited on the
+#   server (n=4) | c13 c.proto added on the server, a.proto as in c12
 git init -q -b dev "$SERVER"
 write_protos "$SERVER"
 c1="$(commit_in c1)"
@@ -94,6 +95,11 @@ rm "$SERVER/OdbDesignLib/protoc/na"$'\n'"me.proto"
 write_protos "$SERVER"
 printf 'syntax = "proto3";\npackage a;\nmessage A { int32 n = 5; }\n' | crlf_text > "$SERVER/OdbDesignLib/protoc/a.proto"
 c11="$(commit_in c11)"   # the ordinary three, a.proto CRLF at n=5: the server moved on from c9
+write_protos "$SERVER"
+printf 'syntax = "proto3";\npackage a;\nmessage A { int32 n = 4; }\n' > "$SERVER/OdbDesignLib/protoc/a.proto"
+c12="$(commit_in c12)"   # a.proto edited on the server
+printf 'syntax = "proto3";\npackage c;\nmessage C { bool ok = 1; }\n' > "$SERVER/OdbDesignLib/protoc/c.proto"
+c13="$(commit_in c13)"   # c.proto added on the server, a.proto as in c12
 # what GitHub allows on the real server: partial clones, and fetching a commit by its id
 git -C "$SERVER" config uploadpack.allowFilter true
 git -C "$SERVER" config uploadpack.allowAnySHA1InWant true
@@ -343,7 +349,27 @@ CASE="both sides changed"
 server_head "$c2"; mkclient "$c1"
 printf 'syntax = "proto3";\npackage b;\nmessage B { string s = 9; }\n' > "$CLIENT/vendored/b.proto"
 mklock "$c1"; run_case
-expect 1 "RESULT: OUT OF SYNC" "a.proto differs" "b.proto differs" "changed here as well as on the server" "commit=$c2"
+expect 1 "RESULT: OUT OF SYNC" "a.proto differs" "b.proto differs" \
+        "Either they were changed here, or they are the server's files as they stood at some commit between the two and the lock was not moved" "commit=$c2"
+
+# The copies are the server's own files as they stood at a commit between the
+# recorded one and the tip, a file the server added later is missing here, and
+# nothing was edited here. The run cannot tell that from a local edit, so the
+# diagnosis names both histories instead of claiming one.
+CASE="copies from a commit between the recorded one and the tip, a file missing here: both histories are named"
+server_head "$c13"; mkclient "$c12"; mklock "$c1"; run_case
+expect 1 "RESULT: OUT OF SYNC" "c.proto is missing here" \
+        "Either they were changed here, or they are the server's files as they stood at some commit between the two and the lock was not moved" \
+        "commit=$c13"
+reject "changed here as well as on the server" "server has moved on. Copy"
+
+CASE="a proto extra here while the server moved on: the sentence stays true for a change made here"
+server_head "$c2"; mkclient "$c1"; mklock "$c1"
+printf 'syntax = "proto3";\n' > "$CLIENT/vendored/zz.proto"
+run_case
+expect 1 "RESULT: OUT OF SYNC" "zz.proto is extra here" \
+        "Either they were changed here, or they are the server's files as they stood at some commit between the two and the lock was not moved" \
+        "commit=$c2"
 
 # ---- links, and names this check cannot read: none of them may read as "the same" ----------------
 

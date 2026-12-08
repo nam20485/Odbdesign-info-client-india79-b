@@ -401,6 +401,12 @@ if [ -n "$head_missing$head_extra$head_differ" ]; then
   # server moved on (the sentence would contradict the distance report above it)
   elif [ -n "$head_differ" ] && [ -z "$head_missing$head_extra" ] && [ "$server_moved" = false ] && [ "$COPIES_IDENTICAL" = true ]; then
     report - "the server's protos are the same at the recorded commit and at $SERVER_BRANCH, and these copies are the server's files byte for byte: their git ids differ only because this repo converts their line endings on check-in. Copying them again changes nothing. Either the server's protos get LF line endings, or this repo stops converting them on check-in (for example 'protoc/** -text' in .gitattributes)."
+  # nothing missing or extra and every differing file the server's byte for byte,
+  # with the server moved on: the lock is behind, and copying cannot change an id -
+  # the conversion is what keeps the run red, so the remedy is the lock alone
+  elif [ -n "$head_differ" ] && [ -z "$head_missing$head_extra" ] && [ "$COPIES_IDENTICAL" = true ]; then
+    report - "these copies are the server's files byte for byte at $SERVER_BRANCH, and the server's protos have changed since the recorded commit: the lock is behind, and this repo converting their line endings on check-in is what keeps the run red. Set $LOCK_FILE to the commit they came from:
+    commit=$head"
   elif [ "$server_moved" = true ]; then
     report - "these copies match neither the recorded commit nor $SERVER_BRANCH: they were changed here as well as on the server. Copy the server's files, then set $LOCK_FILE to the commit they came from:
     commit=$head"

@@ -682,15 +682,17 @@ expect 1 "RESULT: OUT OF SYNC" "b.proto is missing here" "a file was not copied 
 reject "these copies are the server's files byte for byte"
 PDIR="$CLIENT/vendored"
 
-# The same copy after the server moved on from the recorded commit: the
-# byte-identical diagnosis would say the server's protos are the same at both
-# commits, and the distance report just above contradicts it.
-CASE="a byte-identical copy of the moved-on server's file: the moved-on branch speaks"
+# The same copy after the server moved on from the recorded commit: neither the
+# byte-identical diagnosis (whose first sentence would contradict the distance
+# report just above it) nor "changed here" (nothing was changed here) may speak.
+# The lock is behind, and the conversion is what keeps the run red.
+CASE="a byte-identical copy of the moved-on server's file: the lock is behind, and the conversion keeps the run red"
 server_head "$c11"; mkclient "$c11"; mkrepo "$CLIENT"; mklock "$c9"
 PDIR="$CLIENT/repo/vendored"; run_case
-expect 1 "RESULT: OUT OF SYNC" "a.proto differs from the server's dev" "changed here as well as on the server" \
-        "its protos changed in these files since then"
-reject "these copies are the server's files byte for byte" "are the same at the recorded commit and at"
+expect 1 "RESULT: OUT OF SYNC" "a.proto differs from the server's dev" "its protos changed in these files since then" \
+        "these copies are the server's files byte for byte at dev" "the lock is behind" "    commit=$c11"
+reject "changed here as well as on the server" "are the same at the recorded commit and at" \
+        "Copying them again changes nothing"
 PDIR="$CLIENT/vendored"
 
 # The other empty-difference case, where the line-endings sentence is true: an LF

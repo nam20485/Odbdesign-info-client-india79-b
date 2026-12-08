@@ -159,18 +159,18 @@ show_diff() {
 }
 
 # list_problems <missing> <extra> <differ> <what to call the server side> <ref>
+# One name per line, read whole: a name may contain spaces.
 list_problems() {
   local rel
-  [ -z "$1" ] || for rel in $1; do
-    report "$rel" "$rel is missing here: the server's $4 has it, this repo does not"
-  done
-  [ -z "$2" ] || for rel in $2; do
-    report "$rel" "$rel is extra here: the server's $4 has no such proto"
-  done
-  [ -z "$3" ] || for rel in $3; do
-    report "$rel" "$rel differs from the server's $4"
-    show_diff "$rel" "$5"
-  done
+  while IFS= read -r rel; do
+    if [ -n "$rel" ]; then report "$rel" "$rel is missing here: the server's $4 has it, this repo does not"; fi
+  done <<<"$1"
+  while IFS= read -r rel; do
+    if [ -n "$rel" ]; then report "$rel" "$rel is extra here: the server's $4 has no such proto"; fi
+  done <<<"$2"
+  while IFS= read -r rel; do
+    if [ -n "$rel" ]; then report "$rel" "$rel differs from the server's $4"; show_diff "$rel" "$5"; fi
+  done <<<"$3"
 }
 
 distance() {  # how far the server moved on since the lock commit; never affects the verdict
@@ -247,9 +247,11 @@ if [ -n "$head_missing$head_extra$head_differ" ]; then
   list_problems "$head_missing" "$head_extra" "$head_differ" "$SERVER_BRANCH" "$head"
   distance
   if [ -z "$lock_missing$lock_extra$lock_differ" ]; then
-    report - "these copies are exactly the recorded commit's protos, so the server has moved on: sync them"
+    report - "these copies are exactly the recorded commit's protos, so the server has moved on. Copy the server's files, then set $LOCK_FILE to the commit they came from:
+    commit=$head"
   elif [ "$server_moved" = true ]; then
-    report - "these copies match neither the recorded commit nor $SERVER_BRANCH: they were changed here as well as on the server"
+    report - "these copies match neither the recorded commit nor $SERVER_BRANCH: they were changed here as well as on the server. Copy the server's files, then set $LOCK_FILE to the commit they came from:
+    commit=$head"
   else
     report - "the server's protos have not changed since the recorded commit: these copies were changed here"
   fi

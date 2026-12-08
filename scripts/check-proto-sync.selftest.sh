@@ -43,8 +43,9 @@ write_protos() {  # <dir> [replacement a.proto]: the three original stand-in pro
   if [ -n "${2:-}" ]; then printf '%s' "$2" > "$1/OdbDesignLib/protoc/a.proto"; fi
 }
 
-# ---- the stand-in server: four commits on branch "dev" ----------------------------------------
+# ---- the stand-in server: seven commits on branch "dev" ---------------------------------------
 #   c1 base | c2 changes a.proto | c3 adds c.proto | c4 is three commits past c1, protos as in c1
+#   c5 no protos | c6 only unusually named protos | c7 the ordinary three and the unusual ones
 git init -q -b dev "$SERVER"
 write_protos "$SERVER"
 c1="$(commit_in c1)"
@@ -58,13 +59,14 @@ printf 'not a proto\n' > "$SERVER/README.md"
 c4="$(commit_in c4)"
 rm "$SERVER"/OdbDesignLib/protoc/*.proto "$SERVER"/OdbDesignServer/protoc/grpc/service.proto
 c5="$(commit_in c5)"   # the server has no protos at all
-# names git would C-quote in line output: a non-ASCII byte, a double quote, a backslash
-for odd in 'naïve.proto' 'a"b.proto' 'back\slash.proto'; do
+# names that are unusual for git or for shell code: a non-ASCII byte, a double quote,
+# a backslash (all C-quoted in git's line output), and a space
+for odd in 'naïve.proto' 'a"b.proto' 'back\slash.proto' 'with space.proto'; do
   printf 'syntax = "proto3";\n' > "$SERVER/OdbDesignLib/protoc/$odd"
 done
 c6="$(commit_in c6)"   # the server has no ordinary protos, only unusually named ones
 write_protos "$SERVER"
-c7="$(commit_in c7)"   # the ordinary three and the three unusual ones
+c7="$(commit_in c7)"   # the ordinary three and the four unusual ones
 # what GitHub allows on the real server: partial clones, and fetching a commit by its id
 git -C "$SERVER" config uploadpack.allowFilter true
 git -C "$SERVER" config uploadpack.allowAnySHA1InWant true
@@ -188,7 +190,9 @@ reject "server has moved on"
 
 CASE="the server changed a proto and the copies are behind"
 server_head "$c2"; mkclient "$c1"; mklock "$c1"; run_case
-expect 1 "RESULT: OUT OF SYNC" "a.proto differs from the server's dev" "server has moved on: sync them"
+expect 1 "RESULT: OUT OF SYNC" "a.proto differs from the server's dev" "the server has moved on. Copy the server's files" \
+        "then set proto-sync.lock to the commit they came from:
+    commit=$c2"
 reject "changed here"
 
 CASE="behind, with the distance report naming the changed server file"
@@ -204,7 +208,7 @@ API=""
 
 CASE="the server added a proto that is not vendored here"
 server_head "$c3"; mkclient "$c1"; mklock "$c1"; run_case
-expect 1 "RESULT: OUT OF SYNC" "c.proto is missing here" "server has moved on: sync them"
+expect 1 "RESULT: OUT OF SYNC" "c.proto is missing here" "the server has moved on. Copy the server's files" "commit=$c3"
 
 CASE="this repo has a proto the server does not have"
 server_head "$c1"; mkclient "$c1"
@@ -217,19 +221,21 @@ CASE="both sides changed"
 server_head "$c2"; mkclient "$c1"
 printf 'syntax = "proto3";\npackage b;\nmessage B { string s = 9; }\n' > "$CLIENT/vendored/b.proto"
 mklock "$c1"; run_case
-expect 1 "RESULT: OUT OF SYNC" "a.proto differs" "b.proto differs" "changed here as well as on the server"
+expect 1 "RESULT: OUT OF SYNC" "a.proto differs" "b.proto differs" "changed here as well as on the server" "commit=$c2"
 
 CASE="server protos with names git would quote are still compared: missing here"
 server_head "$c7"; mkclient "$c1"; mklock "$c1"; run_case
-expect 1 "RESULT: OUT OF SYNC" "naïve.proto is missing here" 'a"b.proto is missing here' 'back\slash.proto is missing here'
+expect 1 "RESULT: OUT OF SYNC" "naïve.proto is missing here" 'a"b.proto is missing here' 'back\slash.proto is missing here' \
+        "with space.proto is missing here"
+reject "with is missing here"
 
 CASE="server protos with names git would quote are still compared: present here"
 server_head "$c7"; mkclient "$c7"; mklock "$c7"; run_case
-expect 0 "RESULT: IN SYNC" "6 files match"
+expect 0 "RESULT: IN SYNC" "7 files match"
 
 CASE="a server with only unusually named protos is compared too"
 server_head "$c6"; mkclient "$c6"; mklock "$c6"; run_case
-expect 0 "RESULT: IN SYNC" "3 files match"
+expect 0 "RESULT: IN SYNC" "4 files match"
 
 CASE="a local run removes the temporary directory it created"
 server_head "$c1"; mkclient "$c1"; mklock "$c1"; NOTMP=1; run_case; NOTMP=""

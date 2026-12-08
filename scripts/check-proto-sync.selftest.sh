@@ -73,10 +73,11 @@ mkclient() {  # <server commit>: the server's protos at that commit, vendored th
   rm -rf "$CLIENT/stage"
 }
 
-mklock() {  # <commit> | none | malformed
+mklock() {  # <commit> | none | malformed | crlf <commit>
   case "$1" in
     none)      rm -f "$LOCK" ;;
     malformed) printf 'commit=not-a-commit\n' > "$LOCK" ;;
+    crlf)      printf '# Server commit these protos were copied from.\r\ncommit=%s\r\n' "$2" > "$LOCK" ;;
     *)         printf '# Server commit these protos were copied from.\ncommit=%s\n' "$1" > "$LOCK" ;;
   esac
 }
@@ -209,6 +210,10 @@ CASE="files are current but the lock still names the commit they were copied fro
 server_head "$c2"; mkclient "$c2"; mklock "$c1"; run_case
 expect 1 "RESULT: OUT OF SYNC (lock file)" "commit=$c2"
 
+CASE="lock file checked out with CRLF line endings"
+server_head "$c1"; mkclient "$c1"; mklock crlf "$c1"; run_case
+expect 0 "RESULT: IN SYNC"
+
 CASE="no lock file"
 server_head "$c1"; mkclient "$c1"; mklock none; run_case
 expect 2 "proto-sync.lock is missing" "commit=<full commit id>"
@@ -231,12 +236,6 @@ git -C "$CLIENT/repo" -c user.name=selftest -c user.email=selftest@example.inval
 # a Windows-style working copy: every line ends CRLF, the committed blob is LF
 sed -i 's/$/\r/' "$CLIENT"/repo/vendored/*.proto "$CLIENT"/repo/vendored/grpc/*.proto
 PDIR="$CLIENT/repo/vendored"; mklock "$c1"; run_case
-expect 0 "RESULT: IN SYNC"
-
-# the same CRLF tree, reached through a symlinked directory (as macOS /tmp and /var are)
-LINK="$WORK/link"
-ln -s "$CLIENT" "$LINK"
-PDIR="$LINK/repo/vendored"; mklock "$c1"; run_case
 expect 0 "RESULT: IN SYNC"
 
 CASE="the same CRLF tree, reached through a symlinked directory"

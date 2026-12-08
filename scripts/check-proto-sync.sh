@@ -195,7 +195,8 @@ if [ ! -f "$LOCK_FILE" ]; then
     commit=<full commit id>"
   exit 2
 fi
-lock_commit="$(awk -F= '$1 == "commit" { print $2; exit }' "$LOCK_FILE")"
+# a Windows checkout with core.autocrlf leaves the line ending in \r: not part of the id
+lock_commit="$(awk -F= '$1 == "commit" { sub(/\r$/, "", $2); print $2; exit }' "$LOCK_FILE")"
 if ! printf '%s' "$lock_commit" | grep -Eq '^[0-9a-f]{40}$'; then
   report - "$LOCK_FILE has no 'commit=<40 hex digits>' line (found: '${lock_commit:-nothing}')"
   exit 2

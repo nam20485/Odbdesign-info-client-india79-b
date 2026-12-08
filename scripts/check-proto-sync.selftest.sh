@@ -4,8 +4,8 @@
 # its exit code and the files it names, for every way the check can fail. The
 # server is a local git repository reached over file://, the GitHub compare API is
 # answered by a stand-in computed from that same repository, and one git
-# subcommand at a time can be made to fail, so no network is used. A canary proves
-# that these assertions can fail.
+# subcommand at a time can be made to fail (diff can be made to fail with it), so
+# no network is used. A canary proves that these assertions can fail.
 #
 # Usage: check-proto-sync.selftest.sh [path/to/check-proto-sync.sh]
 
@@ -55,7 +55,8 @@ write_protos() {  # <dir> [replacement a.proto]: the three original stand-in pro
 #   c1, protos as in c1
 #   c5 no protos | c6 only unusually named protos | c7 the ordinary three and the unusual ones
 #   c8 the ordinary three and a proto whose name holds a tab | c9 the ordinary three, with
-#   a.proto holding CRLF line endings
+#   a.proto holding CRLF line endings | c10 the ordinary three and a proto whose name holds
+#   a newline
 git init -q -b dev "$SERVER"
 write_protos "$SERVER"
 c1="$(commit_in c1)"
@@ -86,6 +87,10 @@ c8="$(commit_in c8)"   # the ordinary three and a proto whose name holds a tab
 rm "$SERVER/OdbDesignLib/protoc/ta"$'\t'"b.proto"
 printf 'syntax = "proto3";\npackage a;\nmessage A { int32 n = 1; }\n' | crlf_text > "$SERVER/OdbDesignLib/protoc/a.proto"
 c9="$(commit_in c9)"   # the ordinary three, a.proto with CRLF line endings
+write_protos "$SERVER"
+printf 'syntax = "proto3";\npackage n;\n' > "$SERVER/OdbDesignLib/protoc/na"$'\n'"me.proto"
+c10="$(commit_in c10)"   # the ordinary three and a proto whose name holds a newline
+rm "$SERVER/OdbDesignLib/protoc/na"$'\n'"me.proto"
 # what GitHub allows on the real server: partial clones, and fetching a commit by its id
 git -C "$SERVER" config uploadpack.allowFilter true
 git -C "$SERVER" config uploadpack.allowAnySHA1InWant true
@@ -96,6 +101,7 @@ mkclient() {  # <server commit>: the server's protos at that commit, vendored th
   rm -rf "$CLIENT"
   PDIR="$CLIENT/vendored"   # the plain tree is rebuilt, so it is the one under test again
   mkdir -p "$CLIENT/vendored" "$CLIENT/stage"
+  PCLIENT="$(cd "$CLIENT" && pwd -P)"   # what the checker prints: it resolves the path
   local dirs=() d
   for d in OdbDesignLib/protoc OdbDesignServer/protoc/grpc; do
     git -C "$SERVER" cat-file -e "$1:$d" 2>/dev/null && dirs+=("$d")
@@ -171,6 +177,11 @@ exec "$REAL_GIT" "$@"
 STANDIN
 chmod +x "$FAKEBIN/git"
 
+# ---- a diff that fails with status 2, for the case that asks for it ---------------------------
+mkdir -p "$WORK/badbin"
+printf '#!/bin/sh\nexit 2\n' > "$WORK/badbin/diff"
+chmod +x "$WORK/badbin/diff"
+
 # API "" = no token and no repo name (as a fork's pull request would be)
 # API ok = the stand-in answers; API fail = the stand-in is there but fails
 CASE=""; RC=""; OUT=""; PDIR="$CLIENT/vendored"; CI=""; API=""; runs=0
@@ -178,15 +189,24 @@ run_case() {  # runs the checker on the current fixtures; fills RC and OUT
   runs=$((runs + 1))
   local rt="$WORK/run$runs" path="$PATH" repo="" token="" fail=""
   mkdir -p "$rt"
+  # SYMLINKED: the runner's directory is reached through a link, as /var is on macOS
+  if [ -n "${SYMLINKED:-}" ]; then
+    rmdir "$rt"
+    local real="$WORK/real$runs"
+    mkdir -p "$real"
+    ln -s "$real" "$rt"
+  fi
   LAST_RT="$rt"
   # API puts the stand-in for `gh` in front on PATH; FAILSUB the stand-in for `git`.
   if [ -n "$API" ]; then path="$FAKEBIN:$PATH"; repo=stand-in/OdbDesign; token=stand-in; [ "$API" != fail ] || fail=1; fi
   [ -n "${FAILSUB:-}" ] && path="$FAKEBIN:$PATH"
+  [ -n "${FAILDIFF:-}" ] && path="$WORK/badbin:$path"   # FAILDIFF: a diff that exits 2
   RC=0
   # NOTMP: a local run, with no RUNNER_TEMP, so the check makes its own directory under TMPDIR
   local envcmd=(env -u GITHUB_ACTIONS)
   if [ -n "${NOTMP:-}" ]; then envcmd+=(-u RUNNER_TEMP); else envcmd+=(RUNNER_TEMP="$rt"); fi
   [ -n "$CI" ] && envcmd+=(GITHUB_ACTIONS=true)
+  [ -n "${TRACE:-}" ] && envcmd+=(GIT_TRACE=1)   # TRACE: git traces on everything
   # URL and BRANCH change where the checker looks for the server
   envcmd+=(TMPDIR="$rt" PATH="$path" SERVER_URL="${URL:-file://$SERVER}" SERVER_BRANCH="${BRANCH:-dev}"
            SERVER_REPO="$repo" GH_TOKEN="$token" STANDIN_FAIL="$fail" FAILSUB="${FAILSUB:-}"
@@ -214,15 +234,18 @@ expect() {
   done
   echo "ok   [$CASE]"
 }
-# reject <text that the output must not contain>
+# reject <text that the output must not contain>...: every needle is checked
 reject() {
-  cases=$((cases + 1))
-  if grep -qF -- "$1" <<<"$OUT"; then
-    failures=$((failures + 1))
-    echo "FAIL [$CASE]: the output must not mention '$1'"; printf '%s\n' "$OUT" | sed 's/^/      | /'
-    return 1
-  fi
-  echo "ok   [$CASE] (does not mention '$1')"
+  local needle
+  for needle in "$@"; do
+    cases=$((cases + 1))
+    if grep -qF -- "$needle" <<<"$OUT"; then
+      failures=$((failures + 1))
+      echo "FAIL [$CASE]: the output must not mention '$needle'"; printf '%s\n' "$OUT" | sed 's/^/      | /'
+      return 1
+    fi
+    echo "ok   [$CASE] (does not mention '$needle')"
+  done
 }
 # expect_nothing_left <what>: the run left nothing in the directory it was given, or made
 expect_nothing_left() {
@@ -240,7 +263,8 @@ expect_nothing_left() {
 
 CASE="in sync, lock at the tip"
 server_head "$c1"; mkclient "$c1"; mklock "$c1"; run_case
-expect 0 "RESULT: IN SYNC" "3 files match"
+expect 0 "RESULT: IN SYNC" "3 files match" "and the lock names a commit whose protos are these files."
+reject "records where they came from"
 expect_nothing_left "the directory the run was given"
 
 CASE="in sync, lock three commits behind and the server's protos unchanged since"
@@ -289,6 +313,9 @@ API=""
 
 CASE="behind, and the distance report prints names as they are, not as git quotes them"
 server_head "$c7"; mkclient "$c1"; mklock "$c1"; API=ok; run_case; API=""
+expect 1 "RESULT: OUT OF SYNC" "- OdbDesignLib/protoc/naïve.proto" '- OdbDesignLib/protoc/a"b.proto' \
+        '- OdbDesignLib/protoc/back\slash.proto' "- OdbDesignLib/protoc/with space.proto"
+reject '\303'
 expect 1 "RESULT: OUT OF SYNC" "- OdbDesignLib/protoc/naïve.proto" 'a"b.proto'
 reject '\303'
 
@@ -333,29 +360,83 @@ expect 0 "RESULT: IN SYNC" "3 files match"
 CASE="the same link pointing at nothing: the run stops, it does not say 'differs'"
 rm "$WORK/b-elsewhere"
 run_case
-expect 2 "cannot run: $CLIENT/vendored/b.proto could not be hashed"
+expect 2 "cannot run: $PCLIENT/vendored/b.proto could not be hashed"
 reject "RESULT: OUT OF SYNC" "RESULT: IN SYNC"
 
 # Records are <name><TAB><blob id>. With a tab in the name, the rest of the name would
 # sit where the blob id belongs, and two different files would compare equal.
 CASE="a proto whose name holds a tab, on the server and not here: the run stops"
 server_head "$c8"; mkclient "$c1"; mklock "$c1"; run_case
-expect 2 "cannot run: the server has a proto whose name holds a tab"
-reject "RESULT: OUT OF SYNC" "RESULT: IN SYNC"
+expect 2 "cannot run: the server has a proto whose name holds a tab or a newline"
+reject "RESULT: OUT OF SYNC" "RESULT: IN SYNC" "the server's listing at"
 
 CASE="a proto whose name holds a tab, on both sides and different here: the run stops, not 'in sync'"
 server_head "$c8"; mkclient "$c8"; mklock "$c8"
 printf 'syntax = "proto3";\npackage other;\n' > "$CLIENT/vendored/ta"$'\t'"b.proto"
 run_case
-expect 2 "cannot run: the server has a proto whose name holds a tab"
-reject "RESULT: IN SYNC"
+expect 2 "cannot run: the server has a proto whose name holds a tab or a newline"
+reject "RESULT: IN SYNC" "the server's listing at"
+
+CASE="a proto whose name holds a newline, on the server and not here: the run stops"
+server_head "$c10"; mkclient "$c1"; mklock "$c1"; run_case
+expect 2 "cannot run: the server has a proto whose name holds a tab or a newline"
+reject "RESULT: OUT OF SYNC" "RESULT: IN SYNC" "the server's listing at"
 
 CASE="a proto whose name holds a tab, here only: the run stops, not 'extra'"
 server_head "$c1"; mkclient "$c1"; mklock "$c1"
 printf 'syntax = "proto3";\n' > "$CLIENT/vendored/ta"$'\t'"b.proto"
 run_case
-expect 2 "cannot run: this repo has a proto whose name holds a tab"
+expect 2 "cannot run: this repo has a proto whose name holds a tab or a newline"
 reject "RESULT: OUT OF SYNC" "RESULT: IN SYNC"
+
+CASE="a proto whose name holds a newline, here only: the run stops, not split into two names"
+server_head "$c1"; mkclient "$c1"; mklock "$c1"
+printf 'syntax = "proto3";\n' > "$CLIENT/vendored/na"$'\n'"me.proto"
+run_case
+expect 2 "cannot run: this repo has a proto whose name holds a tab or a newline"
+reject "RESULT: OUT OF SYNC" "RESULT: IN SYNC" "git hash-object failed"
+
+CASE="a fifo standing where a proto should be: refused, not skipped"
+server_head "$c1"; mkclient "$c1"; mklock "$c1"; mkfifo "$CLIENT/vendored/pipe.proto"
+run_case
+expect 2 "cannot run: this repo has a *.proto that is neither a regular file nor a link"
+reject "RESULT: IN SYNC" "RESULT: OUT OF SYNC"
+
+CASE="a directory under the proto directory that cannot be listed: the run stops, saying so"
+server_head "$c1"; mkclient "$c1"; mklock "$c1"
+mkdir "$CLIENT/vendored/unreadable"; chmod 000 "$CLIENT/vendored/unreadable"
+run_case
+chmod 755 "$CLIENT/vendored/unreadable"
+expect 2 "cannot run: the files under" "could not be listed (find's message is above)"
+reject "RESULT: OUT OF SYNC" "RESULT: IN SYNC"
+
+# A link into this run's own copy of the server hashes to the server's id whatever
+# this repo holds: with the link standing where a.proto should be, the committed
+# difference below would read as "in sync". The run refuses the link instead.
+CASE="a proto that is a link into this run's own copy of the server: refused"
+server_head "$c1"
+rm -rf "$CLIENT"; mkdir -p "$CLIENT/repo/vendored/grpc"
+printf 'syntax = "proto3";\npackage a;\nmessage A { int32 n = 99; }\n' > "$CLIENT/repo/vendored/a.proto"
+printf 'syntax = "proto3";\npackage b;\nmessage B { string s = 1; }\n' > "$CLIENT/repo/vendored/b.proto"
+printf 'syntax = "proto3";\nimport "a.proto";\nservice S { rpc Call(A) returns (B); }\n' > "$CLIENT/repo/vendored/grpc/service.proto"
+printf '*.proto text eol=lf\n' > "$CLIENT/repo/.gitattributes"
+git init -q "$CLIENT/repo"
+git -C "$CLIENT/repo" add -A >/dev/null 2>&1
+git -C "$CLIENT/repo" -c user.name=selftest -c user.email=selftest@example.invalid commit -q -m base >/dev/null
+NEXT_RT="$WORK/run$((runs + 1))"   # where this case's run will clone the server
+rm "$CLIENT/repo/vendored/a.proto"
+ln -s "$NEXT_RT/proto-sync-server/OdbDesignLib/protoc/a.proto" "$CLIENT/repo/vendored/a.proto"
+PDIR="$CLIENT/repo/vendored"; mklock "$c1"; run_case
+expect 2 "cannot run: this repo has a proto that is a link into this run's own copy of the server"
+reject "RESULT: IN SYNC" "RESULT: OUT OF SYNC"
+
+CASE="the same link, with the run's own directory reached through a symlink"
+NEXT_RT="$WORK/run$((runs + 1))"
+ln -sfn "$NEXT_RT/proto-sync-server/OdbDesignLib/protoc/a.proto" "$CLIENT/repo/vendored/a.proto"
+PDIR="$CLIENT/repo/vendored"; mklock "$c1"; SYMLINKED=1; run_case; SYMLINKED=""
+expect 2 "cannot run: this repo has a proto that is a link into this run's own copy of the server"
+reject "RESULT: IN SYNC" "RESULT: OUT OF SYNC"
+PDIR="$CLIENT/vendored"
 
 CASE="server protos with names git would quote are still compared: missing here"
 server_head "$c7"; mkclient "$c1"; mklock "$c1"; run_case
@@ -410,6 +491,11 @@ CASE="the server has no such branch"
 BRANCH=no-such-branch; run_case; BRANCH=""
 expect 2 "cannot run: could not fetch" "at branch 'no-such-branch'"
 
+CASE="a clone whose sparse checkout fails still ends as 'could not fetch'"
+server_head "$c1"; mkclient "$c1"; mklock "$c1"; FAILSUB="sparse-checkout"; run_case; FAILSUB=""
+expect 2 "cannot run: could not fetch"
+reject "RESULT: IN SYNC" "RESULT: OUT OF SYNC"
+
 CASE="PROTO_DIR is not set"
 PDIR=""; run_case; PDIR="$CLIENT/vendored"
 expect 2 "cannot run: PROTO_DIR is not set"
@@ -433,10 +519,16 @@ server_head "$c2"; mkclient "$c1"; mklock "$c1"; FAILSUB="ls-tree:$c1"; run_case
 expect 2 "cannot run: the server's listing at ${c1:0:12} could not be read"
 reject "RESULT: OUT OF SYNC"
 
-CASE="a vendored file cannot be hashed"
-FAILSUB="hash-object"; run_case; FAILSUB=""
-expect 2 "cannot run: $CLIENT/vendored/a.proto could not be hashed"
-reject "RESULT: OUT OF SYNC"
+CASE="a vendored file cannot be hashed: git's reason is kept, and CI gets the annotation"
+CI=1; FAILSUB="hash-object"; run_case; FAILSUB=""; CI=""
+expect 2 "cannot run: $PCLIENT/vendored/a.proto could not be hashed (git hash-object failed: stand-in git: 'hash-object' made to fail)" \
+        "::error::cannot run: $PCLIENT/vendored/a.proto could not be hashed (git hash-object failed"
+reject "RESULT: OUT OF SYNC" "RESULT: IN SYNC" "git hash-object printed nothing"
+
+CASE="git traced on the hash calls still hashes"
+server_head "$c1"; mkclient "$c1"; mklock "$c1"; TRACE=1; run_case; TRACE=""
+expect 0 "RESULT: IN SYNC" "3 files match"
+reject "could not be hashed"
 
 # ---- a part of the report cannot be read: the rest is still true, and it says so -----------
 
@@ -453,7 +545,23 @@ reject "@@"
 
 CASE="no lock file"
 server_head "$c1"; mkclient "$c1"; mklock none; run_case
-expect 2 "proto-sync.lock is missing" "commit=<full commit id>"
+expect 2 "proto-sync.lock is missing" "commit=<full commit id>" "names a commit of the server whose protos are exactly these files"
+reject "records the server commit these protos were copied from"
+
+CASE="a lock file in UTF-16: the encoding is named, not 'found 0'"
+server_head "$c1"; mkclient "$c1"
+command -v iconv >/dev/null 2>&1 || { echo "self-test: iconv is needed for the UTF-16 lock case" >&2; exit 2; }
+printf 'commit=%s\n' "$c1" | iconv -f UTF-8 -t UTF-16LE > "$LOCK"
+run_case
+expect 2 "UTF-16- or UTF-32-encoded"
+reject "RESULT: IN SYNC" "found 0"
+
+CASE="a lock file that starts with a UTF-8 byte-order mark: the mark is named, not 'found 0'"
+server_head "$c1"; mkclient "$c1"
+printf '\357\273\277commit=%s\n' "$c1" > "$LOCK"
+run_case
+expect 2 "byte-order mark"
+reject "RESULT: IN SYNC" "found 0"
 
 CASE="lock file without a commit id"
 mklock malformed; run_case
@@ -467,6 +575,14 @@ reject "RESULT: IN SYNC"
 CASE="lock file names a commit the server does not have"
 mklock 0000000000000000000000000000000000000000; run_case
 expect 1 "which the server does not have"
+
+CASE="a clone whose remote is not named origin still finds the recorded commit"
+server_head "$c1"; mkclient "$c1"; mklock "$c1"
+git config --file "$GIT_CONFIG_GLOBAL" clone.defaultRemoteName upstream
+run_case
+git config --file "$GIT_CONFIG_GLOBAL" --unset clone.defaultRemoteName
+expect 0 "RESULT: IN SYNC" "3 files match"
+reject "which the server does not have"
 
 CASE="line endings converted by the checkout still count as identical"
 server_head "$c1"; mkclient "$c1"; mkrepo "$CLIENT"
@@ -507,6 +623,16 @@ PDIR="$LINK/repo/vendored"; run_case
 expect 1 "::error file=vendored/a.proto::a.proto differs from the server's dev"
 reject "::error file=/"
 PDIR="$CLIENT/repo/vendored"
+CASE="in CI, a comma or a colon in the name survives in the annotation's file property"
+server_head "$c1"; mkclient "$c1"; mkrepo "$CLIENT"
+printf 'syntax = "proto3";\n' > "$CLIENT/repo/vendored/a,b.proto"
+printf 'syntax = "proto3";\n' > "$CLIENT/repo/vendored/a:b.proto"
+PDIR="$CLIENT/repo/vendored"; mklock "$c1"; run_case   # CI is already 1
+expect 1 "::error file=vendored/a%2Cb.proto::a,b.proto is extra here" \
+        "::error file=vendored/a%3Ab.proto::a:b.proto is extra here"
+reject "::error file=vendored/a,b.proto" "::error file=vendored/a:b.proto"
+PDIR="$CLIENT/vendored"   # CI stays 1: the two cases below run in CI as well
+
 CASE="in CI, a multi-line message is one annotation command"
 server_head "$c2"; mkclient "$c2"; mklock "$c1"; run_case
 expect 1 "RESULT: OUT OF SYNC (lock file)"
@@ -520,13 +646,45 @@ fi
 PDIR="$CLIENT/vendored"; CI=""
 
 # The server's a.proto with CRLF line endings, copied byte for byte into a repo that
-# converts them on check-in: the copy can never hash equal. The run says so, and why.
-CASE="a server file with CRLF line endings, in a repo that converts them on check-in: said to differ only in line endings"
+# converts them on check-in: the copy can never hash equal. The per-file note says the
+# copy is the server's file, and the diagnosis names the conversion, not a stale copy
+# and a "copy them again" remedy that cannot change the ids.
+CASE="a server file with CRLF line endings, in a repo that converts them on check-in: the whole story"
 server_head "$c9"; mkclient "$c9"; mkrepo "$CLIENT"; mklock "$c9"
 PDIR="$CLIENT/repo/vendored"; run_case
-expect 1 "RESULT: OUT OF SYNC" "a.proto differs from the server's dev" "the two differ only in their line endings"
-reject "@@"
+expect 1 "RESULT: OUT OF SYNC" "a.proto differs from the server's dev" "the copy is the server's file, byte for byte" \
+        "these copies are the server's files byte for byte" "Either the server's protos get LF line endings"
+reject "@@" "one has CRLF, the other LF" "Either they were changed here" "Copy the server's files"
 PDIR="$CLIENT/vendored"
+
+# One byte-identical copy next to a genuinely edited one: the byte-identical
+# diagnosis must not fire, because the edited file is exactly what "changed here"
+# describes, and copying the server's files does fix that one.
+CASE="a byte-identical CRLF copy next to a genuinely edited file: said to be changed here"
+server_head "$c9"; mkclient "$c9"; mkrepo "$CLIENT"; mklock "$c9"
+printf 'syntax = "proto3";\npackage b;\nmessage B { string s = 2; }\n' > "$CLIENT/repo/vendored/b.proto"
+PDIR="$CLIENT/repo/vendored"; run_case
+expect 1 "RESULT: OUT OF SYNC" "b.proto differs from the server's dev" "Either they were changed here"
+reject "these copies are the server's files byte for byte"
+PDIR="$CLIENT/vendored"
+
+# The other empty-difference case, where the line-endings sentence is true: an LF
+# server file and a CRLF copy of it in a tree that does not convert on check-in.
+CASE="a CRLF copy of an LF server file, in a tree that does not convert: said to differ only in line endings"
+server_head "$c1"; mkclient "$c1"
+for f in "$CLIENT"/vendored/*.proto "$CLIENT"/vendored/grpc/*.proto; do crlf "$f"; done
+mklock "$c1"; run_case
+expect 1 "RESULT: OUT OF SYNC" "a.proto differs from the server's dev" "the two differ only in their line endings: one has CRLF, the other LF"
+reject "@@"
+
+# diff's status is taken separately: a diff that fails is not an empty difference,
+# and it must not be explained as line endings either.
+CASE="diff itself failing: said, not taken for an empty difference"
+server_head "$c1"; mkclient "$c1"
+printf 'syntax = "proto3";\npackage a;\nmessage A { int32 n = 2; }\n' > "$CLIENT/vendored/a.proto"
+mklock "$c1"; FAILDIFF=1; run_case; FAILDIFF=""
+expect 1 "RESULT: OUT OF SYNC" "a.proto differs from the server's dev" "the difference could not be shown: diff exited 2"
+reject "one has CRLF, the other LF" "-message A { int32 n = 1; }"
 
 # ---- canary: the assertions above must be able to fail ----------------------------------------
 # An in-sync tree exits 0. Asking expect for a 1 on it must therefore be refused.
@@ -540,6 +698,19 @@ if [ "$canary" -ne 1 ]; then
   failures=$((failures + 1))
 else
   echo "ok   [canary] (a wrong expectation is refused)"
+fi
+
+# reject must refuse a present needle in any position, not only the first.
+CASE="canary (reject)"
+OUT="the rejected needle is here"
+cases=$((cases + 1))   # the expectation below runs in a subshell, so count it here
+rcanary=0
+( reject "needle absent from the output" "is here" ) >/dev/null 2>&1 || rcanary=1
+if [ "$rcanary" -ne 1 ]; then
+  echo "FAIL [canary (reject)]: reject let a present second needle pass, so its 'ok' lines are worthless"
+  failures=$((failures + 1))
+else
+  echo "ok   [canary (reject)] (a present rejected needle is refused)"
 fi
 
 echo

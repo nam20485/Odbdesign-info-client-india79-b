@@ -36,6 +36,11 @@
 set -euo pipefail
 export LC_ALL=C
 
+# The listing pipelines read stdout, so the annotations take another road (fd 3,
+# the stdout this script was started with): written to stdout, a "cannot run"
+# annotation raised inside a listing would be swallowed by the sort it feeds.
+exec 3>&1
+
 SERVER_URL="${SERVER_URL:-https://github.com/nam20485/OdbDesign.git}"
 SERVER_BRANCH="${SERVER_BRANCH:-development}"
 SERVER_REPO="${SERVER_REPO-nam20485/OdbDesign}"
@@ -49,13 +54,24 @@ NL=$'\n'
 in_ci() { [ "${GITHUB_ACTIONS:-}" = "true" ]; }
 
 # annotate <path or -> <message>: a GitHub annotation; workflow commands are one line
+# The message is the command's data section (% CR LF escaped). The file is a command
+# property, where a comma ends the property list and a colon ends the value, so a
+# path holds the same escapes plus : and , - otherwise a name like "a,b.proto" is
+# truncated at the comma and the annotation loses or misplaces the file.
 annotate() {
   in_ci || return 0
-  local body="${2//'%'/'%25'}"
+  local body="${2//'%'/'%25'}" where="$1"
   body="${body//$'\r'/}"
   body="${body//$'\n'/'%0A'}"
-  if [ "$1" = "-" ]; then printf '::error::%s\n' "$body"
-  else printf '::error file=%s::%s\n' "$1" "$body"; fi
+  if [ "$1" != "-" ]; then
+    where="${1//'%'/'%25'}"
+    where="${where//$'\r'/}"
+    where="${where//$'\n'/'%0A'}"
+    where="${where//':'/'%3A'}"
+    where="${where//','/'%2C'}"
+  fi
+  if [ "$1" = "-" ]; then printf '::error::%s\n' "$body" >&3
+  else printf '::error file=%s::%s\n' "$where" "$body" >&3; fi
 }
 
 # report <client-relative path or -> <message>: one problem, on stderr and as an annotation
@@ -67,6 +83,9 @@ report() {
 }
 
 cannot_run() { report - "cannot run: $*"; exit 2; }
+# Inside a listing pipeline the exit status says "already said" (3): the caller
+# exits 2 without printing a second "cannot run" line for the same failure.
+refuse() { report - "cannot run: $*"; exit 3; }
 
 [ -n "$PROTO_DIR" ] || cannot_run "PROTO_DIR is not set"
 [ -d "$PROTO_DIR" ] || cannot_run "PROTO_DIR does not exist: $PROTO_DIR"
@@ -93,6 +112,9 @@ if ! {
   cannot_run "could not fetch $SERVER_URL at branch '$SERVER_BRANCH'"
 fi
 head="$(git -C "$SERVER_DIR" rev-parse HEAD)" || cannot_run "the $SERVER_BRANCH head of $SERVER_URL could not be read"
+# physical, as readlink -f reports targets: the refusal of a link into this clone
+# must compare like with like, or a symlinked $WORK would slip past it
+SERVER_DIR="$(cd "$SERVER_DIR" && pwd -P)"
 
 # server_entries <ref>: "<client-relative path><TAB><blob id>" for every *.proto
 # the server has under its two directories at that ref.
@@ -113,7 +135,7 @@ server_entries() {
         esac
         # The record is <name><TAB><blob id>: a tab or a newline in the name would put
         # part of the name where the blob id belongs, and the two would compare equal.
-        case "$rel" in *"$TAB"*|*"$NL"*) report - "cannot run: the server has a proto whose name holds a tab or a newline, which this check cannot compare: $rel"; exit 2 ;; esac
+        case "$rel" in *"$TAB"*|*"$NL"*) refuse "the server has a proto whose name holds a tab or a newline, which this check cannot compare: $rel" ;; esac
         meta="${entry%%"$TAB"*}"   # <mode> <type> <object>
         printf '%s\t%s\n' "$rel" "${meta##* }"
       done
@@ -146,16 +168,43 @@ fi
 # stdout is the list the caller reads, so every message goes through report (stderr).
 # Links are listed as well as files: the build reads a *.proto link by what it points
 # at, so one standing where a proto should be is compared, and an extra one is extra.
+# NUL records, like the server's listing: a newline in a name would split a line
+# record in two, and the halves would be hashed as files that do not exist.
+# A *.proto that is neither a regular file nor a link (a fifo, a socket, a device)
+# never reaches that listing, so it would read as "in sync"; it is refused instead.
 client_entries() {
-  (cd "$PROTO_DIR" && find . \( -type f -o -type l \) -name '*.proto' | sed 's|^\./||' | sort) \
-    | while IFS= read -r rel; do
-        # The record is <name><TAB><blob id>: a tab in the name would put part of the
-        # name where the blob id belongs, and the two would compare equal.
-        case "$rel" in *"$TAB"*) report - "cannot run: this repo has a proto whose name holds a tab, which this check cannot compare: $rel"; exit 2 ;; esac
-        # output and errors together: on a failure, git's reason is part of the message
-        hashed="$(hash_client_file "$PROTO_DIR/$rel" 2>&1)" || hashed=""
+  local rel hashed target odd
+  local err="$WORK/proto-sync.hash-err"
+  if odd="$(cd "$PROTO_DIR" && find . ! -type f ! -type l -name '*.proto' -print0 | tr '\0' '\n')"; then
+    if [ -n "$odd" ]; then
+      refuse "this repo has a *.proto that is neither a regular file nor a link, which this check cannot hash: ${odd//$'\n'/; }"
+    fi
+  else
+    refuse "the files under $PROTO_DIR could not be listed (find's message is above)"
+  fi
+  (cd "$PROTO_DIR" && find . \( -type f -o -type l \) -name '*.proto' -print0 | sort -z) \
+    | while IFS= read -r -d '' rel; do
+        rel="${rel#./}"
+        # The record is <name><TAB><blob id>: a tab or a newline in the name would put
+        # part of the name where the blob id belongs, and the two would compare equal.
+        case "$rel" in *"$TAB"*|*"$NL"*) refuse "this repo has a proto whose name holds a tab or a newline, which this check cannot compare: $rel" ;; esac
+        # A link into this run's own copy of the server would hash to the server's id
+        # whatever this repo holds, so the file it stands for could never be wrong:
+        # it is refused instead of compared.
+        if [ -L "$PROTO_DIR/$rel" ]; then
+          target="$(readlink -f "$PROTO_DIR/$rel" 2>/dev/null)" || target=""
+          case "$target" in "$SERVER_DIR"|"$SERVER_DIR"/*)
+            refuse "this repo has a proto that is a link into this run's own copy of the server ($target), so it would always hash equal: $rel" ;;
+          esac
+        fi
+        # stderr goes to a file, not into the value: a trace-bearing environment must
+        # not make a valid hash read as a failure, and a failure keeps git's reason.
+        if ! hashed="$(hash_client_file "$PROTO_DIR/$rel" 2>"$err")"; then
+          hashed="$(tr '\n' ' ' <"$err" | sed 's/ *$//')" || hashed=""
+          refuse "$PROTO_DIR/$rel could not be hashed (git hash-object failed: ${hashed:-it printed nothing})"
+        fi
         case "$hashed" in
-          *[!0-9a-f]*|'') report - "cannot run: $PROTO_DIR/$rel could not be hashed (${hashed:-git hash-object printed nothing})"; exit 2 ;;
+          *[!0-9a-f]*|'') refuse "$PROTO_DIR/$rel could not be hashed (git hash-object printed: ${hashed:-nothing})" ;;
         esac
         printf '%s\t%s\n' "$rel" "$hashed"
       done
@@ -165,11 +214,21 @@ client_entries() {
 # (in both, different content) and LISTING (the server's sorted entries):
 # newline-separated client-relative paths
 compare_to() {
-  local server="$WORK/proto-sync.server" client="$WORK/proto-sync.client"
-  server_entries "$1" | sort >"$server" || cannot_run "the server's listing at ${1:0:12} could not be read"
+  local server="$WORK/proto-sync.server" client="$WORK/proto-sync.client" st=0
+  server_entries "$1" | sort >"$server" || st=$?
+  if [ "$st" != 0 ]; then
+    # a refusal has already been reported (3); anything else is an unreadable listing
+    [ "$st" = 3 ] || cannot_run "the server's listing at ${1:0:12} could not be read"
+    exit 2
+  fi
   # A directory that cannot be listed stops the run with find's own message: a proto
   # skipped here would otherwise be reported as missing from this repo.
-  client_entries | sort >"$client" || exit 2
+  st=0
+  client_entries | sort >"$client" || st=$?
+  if [ "$st" != 0 ]; then
+    [ "$st" = 3 ] || cannot_run "the files under $PROTO_DIR could not be listed (find's message is above)"
+    exit 2
+  fi
   LISTING="$(cat "$server")"
   MISSING="$(comm -23 <(cut -f1 "$server") <(cut -f1 "$client"))"
   EXTRA="$(comm -13 <(cut -f1 "$server") <(cut -f1 "$client"))"
@@ -179,26 +238,43 @@ compare_to() {
 # show_diff <client-relative path> <ref>: the first lines of the server-to-here difference.
 # Both sides without carriage returns, so that a checkout with Windows line endings
 # shows the real edit and not every line. The verdict is made on git's ids, not here.
+# An empty difference is not one thing: diff's own status and a byte comparison of
+# the two raw files tell a real line-endings pair apart from a copy that is the
+# server's file byte for byte (only its git id differs, through the conversion),
+# and from a diff that itself failed. THIS_COPY_IDENTICAL records which.
 show_diff() {
-  local server_copy="$WORK/proto-sync.server-copy" here_copy="$WORK/proto-sync.here-copy" shown
+  local server_copy="$WORK/proto-sync.server-copy" here_copy="$WORK/proto-sync.here-copy" shown diff_rc
+  THIS_COPY_IDENTICAL=false
   if ! git -C "$SERVER_DIR" show "$2:$(server_path "$1")" >"$server_copy" 2>/dev/null; then
     printf '        (the server version of %s could not be read)\n' "$1" >&2
     return 0
   fi
-  tr -d '\r' <"$server_copy" >"$server_copy.lf"
-  tr -d '\r' <"$PROTO_DIR/$1" >"$here_copy.lf"
-  shown="$(diff -U0 --label "server/$1" --label "here/$1" "$server_copy.lf" "$here_copy.lf" 2>/dev/null || true)"
-  if [ -z "$shown" ]; then
-    printf '        (the two differ only in their line endings: one has CRLF, the other LF. The verdict is made on git ids after check-in conversion, so the line endings have to match the server ones too)\n' >&2
+  if ! tr -d '\r' <"$server_copy" >"$server_copy.lf" || ! tr -d '\r' <"$PROTO_DIR/$1" >"$here_copy.lf"; then
+    printf '        (the difference could not be shown: a file could not be read)\n' >&2
     return 0
   fi
-  printf '%s\n' "$shown" | sed -n '3,18p' | sed 's/^/        /' >&2
+  diff_rc=0
+  shown="$(diff -U0 --label "server/$1" --label "here/$1" "$server_copy.lf" "$here_copy.lf" 2>/dev/null)" || diff_rc=$?
+  if [ "$diff_rc" = 1 ]; then
+    printf '%s\n' "$shown" | sed -n '3,18p' | sed 's/^/        /' >&2
+  elif [ "$diff_rc" != 0 ]; then
+    printf '        (the difference could not be shown: diff exited %s)\n' "$diff_rc" >&2
+  elif cmp -s "$server_copy" "$PROTO_DIR/$1"; then
+    THIS_COPY_IDENTICAL=true
+    printf "        (the copy is the server's file, byte for byte; the two git ids differ only because this repo converts it on check-in)\n" >&2
+  else
+    printf '        (the two differ only in their line endings: one has CRLF, the other LF. The verdict is made on git ids after check-in conversion, so the line endings have to match the server ones too)\n' >&2
+  fi
 }
 
 # list_problems <missing> <extra> <differ> <what to call the server side> <ref>
 # One name per line, read whole: a name may contain spaces.
+# COPIES_IDENTICAL ends true when every differing file is the server's file byte
+# for byte. The verdict guards it with a non-empty differ list: with no differing
+# file it says nothing.
 list_problems() {
   local rel
+  COPIES_IDENTICAL=true
   while IFS= read -r rel; do
     if [ -n "$rel" ]; then report "$rel" "$rel is missing here: the server's $4 has it, this repo does not"; fi
   done <<<"$1"
@@ -206,7 +282,11 @@ list_problems() {
     if [ -n "$rel" ]; then report "$rel" "$rel is extra here: the server's $4 has no such proto"; fi
   done <<<"$2"
   while IFS= read -r rel; do
-    if [ -n "$rel" ]; then report "$rel" "$rel differs from the server's $4"; show_diff "$rel" "$5"; fi
+    if [ -n "$rel" ]; then
+      report "$rel" "$rel differs from the server's $4"
+      show_diff "$rel" "$5"
+      [ "$THIS_COPY_IDENTICAL" = true ] || COPIES_IDENTICAL=false
+    fi
   done <<<"$3"
 }
 
@@ -217,8 +297,10 @@ distance() {  # how far the server moved on since the lock commit; never affects
     ahead="$(gh api "repos/$SERVER_REPO/compare/${lock_commit}...${head}" --jq .ahead_by 2>/dev/null)" || ahead=""
   fi
   # from the two commits' trees, so it is exact (the compare API lists at most 300 files)
-  if changed="$(git -C "$SERVER_DIR" -c core.quotePath=false diff --name-only --no-renames "$lock_commit" "$head" \
-                 -- "$SERVER_MESSAGE_DIR" "$SERVER_GRPC_DIR" 2>/dev/null)"; then
+  # NUL records with the names as they are: line output would C-quote a name with a
+  # double quote, a backslash or a control character in it
+  if changed="$(git -C "$SERVER_DIR" diff --name-only -z --no-renames "$lock_commit" "$head" \
+                 -- "$SERVER_MESSAGE_DIR" "$SERVER_GRPC_DIR" 2>/dev/null | tr '\0' '\n')"; then
     listed=true
   fi
   if [ -z "$ahead" ] && [ "$listed" = false ]; then
@@ -242,7 +324,12 @@ distance() {  # how far the server moved on since the lock commit; never affects
 
 # An empty comparison is not a verdict: if the server had no protos here, "0 files
 # match" would read as in sync. That would mean the directories moved.
-head_listing="$(server_entries "$head" | sort)" || cannot_run "the server's listing at ${head:0:12} could not be read"
+st=0
+head_listing="$(server_entries "$head" | sort)" || st=$?
+if [ "$st" != 0 ]; then
+  [ "$st" = 3 ] || cannot_run "the server's listing at ${head:0:12} could not be read"
+  exit 2
+fi
 if [ -z "$head_listing" ]; then
   cannot_run "the server's $SERVER_BRANCH head has no .proto files under $SERVER_MESSAGE_DIR or $SERVER_GRPC_DIR"
 fi
@@ -250,9 +337,15 @@ fi
 # ---- the lock -------------------------------------------------------------------------------
 
 if [ ! -f "$LOCK_FILE" ]; then
-  report - "$LOCK_FILE is missing. It records the server commit these protos were copied from:
+  report - "$LOCK_FILE is missing. It names a commit of the server whose protos are exactly these files:
     # <one comment line saying what this file is>
     commit=<full commit id>"
+  exit 2
+fi
+# A file saved as UTF-16 or UTF-32 holds zero bytes; a UTF-8 BOM lands in the first
+# field. Both would be refused as "found 0" with no hint why, so name the encoding.
+if head -c 64 "$LOCK_FILE" | od -An -tx1 | grep -qw 00; then
+  report - "$LOCK_FILE is UTF-16- or UTF-32-encoded: it holds zero bytes, which these encodings write and text this check can read does not. Save it as UTF-8 without a byte-order mark, holding one 'commit=<40 hex digits>' line"
   exit 2
 fi
 # Exactly one such line: with two, one would be ignored, and it could be the stale one.
@@ -260,6 +353,10 @@ fi
 lock_commit="$(awk -F= '$1 == "commit" { sub(/\r$/, "", $2); print $2; exit }' "$LOCK_FILE")"
 lock_lines="$(awk -F= '$1 == "commit" { n++ } END { print n + 0 }' "$LOCK_FILE")"
 if [ "$lock_lines" != 1 ]; then
+  if [ "$(head -c 3 "$LOCK_FILE")" = $'\357\273\277' ]; then
+    report - "$LOCK_FILE starts with a UTF-8 byte-order mark, which this check reads as part of the first line. Save it without one, holding one 'commit=<40 hex digits>' line"
+    exit 2
+  fi
   report - "$LOCK_FILE must hold exactly one 'commit=<40 hex digits>' line (found $lock_lines)"
   exit 2
 fi
@@ -268,7 +365,10 @@ if ! printf '%s' "$lock_commit" | grep -Eq '^[0-9a-f]{40}$'; then
   exit 2
 fi
 
-if ! { git -C "$SERVER_DIR" fetch --quiet --depth 1 origin "$lock_commit" \
+# the clone names its remote after clone.defaultRemoteName, which need not be origin
+remote="$(git -C "$SERVER_DIR" remote | head -n 1)" || remote=""
+remote="${remote:-origin}"
+if ! { git -C "$SERVER_DIR" fetch --quiet --depth 1 "$remote" "$lock_commit" \
         && git -C "$SERVER_DIR" cat-file -e "${lock_commit}^{commit}"; } >"$clone_log" 2>&1; then
   report - "$LOCK_FILE names commit ${lock_commit:0:12}, which the server does not have (or it could not be fetched)"
   exit 1
@@ -296,6 +396,8 @@ if [ -n "$head_missing$head_extra$head_differ" ]; then
   if [ -z "$lock_missing$lock_extra$lock_differ" ]; then
     report - "these copies are exactly the recorded commit's protos, so the server has moved on. Copy the server's files, then set $LOCK_FILE to the commit they came from:
     commit=$head"
+  elif [ -n "$head_differ" ] && [ "$COPIES_IDENTICAL" = true ]; then
+    report - "the server's protos are the same at the recorded commit and at $SERVER_BRANCH, and these copies are the server's files byte for byte: their git ids differ only because this repo converts their line endings on check-in. Copying them again changes nothing. Either the server's protos get LF line endings, or this repo stops converting them on check-in (for example 'protoc/** -text' in .gitattributes)."
   elif [ "$server_moved" = true ]; then
     report - "these copies match neither the recorded commit nor $SERVER_BRANCH: they were changed here as well as on the server. Copy the server's files, then set $LOCK_FILE to the commit they came from:
     commit=$head"
@@ -314,7 +416,12 @@ if [ -n "$lock_missing$lock_extra$lock_differ" ]; then
   exit 1
 fi
 
-count="$(client_entries | wc -l | tr -d ' ')"
-printf 'IN SYNC: %s files match %s %s, and the lock records where they came from.\n' "$count" "${SERVER_REPO:-the server}" "$SERVER_BRANCH"
+st=0
+count="$(client_entries | wc -l | tr -d ' ')" || st=$?
+if [ "$st" != 0 ]; then
+  [ "$st" = 3 ] || cannot_run "the files under $PROTO_DIR could not be counted"
+  exit 2
+fi
+printf 'IN SYNC: %s files match %s %s, and the lock names a commit whose protos are these files.\n' "$count" "${SERVER_REPO:-the server}" "$SERVER_BRANCH"
 if [ "$lock_commit" != "$head" ]; then distance; fi
 printf 'RESULT: IN SYNC\n'

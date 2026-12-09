@@ -723,7 +723,7 @@ expect_err "RESULT: OUT OF SYNC (lock file)"; reject_err "::error"
 cases=$((cases + 1))
 if ! grep -Eq "^::error::.*%0A.*commit=${c2}\$" <<<"$OUT"; then
   failures=$((failures + 1))
-  echo "FAIL [$CASE]: no single-line annotation carrying the fix"; printf '%s\n' "$OUT" | sed 's/^/      | /'
+  echo "FAIL [$CASE]: no single-line annotation carrying the fix"; show_output
 else
   echo "ok   [$CASE] (one annotation line carries the fix)"
 fi

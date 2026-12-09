@@ -193,8 +193,8 @@ chmod +x "$WORK/badbin/diff"
 
 # API "" = no token and no repo name (as a fork's pull request would be)
 # API ok = the stand-in answers; API fail = the stand-in is there but fails
-CASE=""; RC=""; OUT=""; PDIR="$CLIENT/vendored"; CI=""; API=""; runs=0
-run_case() {  # runs the checker on the current fixtures; fills RC and OUT
+CASE=""; RC=""; OUT=""; ERR=""; PDIR="$CLIENT/vendored"; CI=""; API=""; runs=0
+run_case() {  # runs the checker on the current fixtures; fills RC, OUT and ERR
   runs=$((runs + 1))
   local rt="$WORK/run$runs" path="$PATH" repo="" token="" fail=""
   mkdir -p "$rt"
@@ -220,42 +220,79 @@ run_case() {  # runs the checker on the current fixtures; fills RC and OUT
   envcmd+=(TMPDIR="$rt" PATH="$path" SERVER_URL="${URL:-file://$SERVER}" SERVER_BRANCH="${BRANCH:-dev}"
            SERVER_REPO="$repo" GH_TOKEN="$token" STANDIN_FAIL="$fail" FAILSUB="${FAILSUB:-}"
            PROTO_DIR="$PDIR" LOCK_FILE="$LOCK")
-  OUT="$(cd "$WORK" && "${envcmd[@]}" bash "$CHECK" 2>&1)" || RC=$?
+  # In CI mode the two streams are kept apart: OUT is stdout, ERR stderr. An annotation
+  # is a workflow command only on stdout (Actions ignores the line on stderr), so a case
+  # must be able to see which stream the check put it on.
+  if [ -n "$CI" ]; then
+    OUT="$(cd "$WORK" && "${envcmd[@]}" bash "$CHECK" 2>"$WORK/stderr$runs.txt")" || RC=$?
+    ERR="$(cat "$WORK/stderr$runs.txt" 2>/dev/null || true)"
+  else
+    OUT="$(cd "$WORK" && "${envcmd[@]}" bash "$CHECK" 2>&1)" || RC=$?
+    ERR=""
+  fi
 }
 
 cases=0; failures=0
-# expect <exit code> <text that the output must contain>...
+# expect <exit code> <text that stdout must contain>...
 expect() {
   local want="$1"; shift
   cases=$((cases + 1))
   if [ "$RC" != "$want" ]; then
     failures=$((failures + 1))
-    echo "FAIL [$CASE]: expected exit $want, got ${RC:-?}"; printf '%s\n' "$OUT" | sed 's/^/      | /'
+    echo "FAIL [$CASE]: expected exit $want, got ${RC:-?}"; show_output
     return 1
   fi
   local needle
   for needle in "$@"; do
     if ! grep -qF -- "$needle" <<<"$OUT"; then
       failures=$((failures + 1))
-      echo "FAIL [$CASE]: the output does not mention '$needle'"; printf '%s\n' "$OUT" | sed 's/^/      | /'
+      echo "FAIL [$CASE]: the output does not mention '$needle'"; show_output
       return 1
     fi
   done
   echo "ok   [$CASE]"
 }
-# reject <text that the output must not contain>...: every needle is checked
-reject() {
-  local needle
+# show_output: what the check printed, for a FAIL line (stderr apart, where it was kept apart)
+show_output() {
+  printf '%s\n' "$OUT" | sed 's/^/      | /'
+  if [ -n "$ERR" ]; then
+    echo "      | --- stderr ---"
+    printf '%s\n' "$ERR" | sed 's/^/      | /'
+  fi
+}
+# reject <text that stdout must not contain>...: every needle is checked.
+# expect_err and reject_err say the same of stderr, for the CI cases, where the streams
+# are kept apart: an annotation is a workflow command only on stdout, so a case has to
+# see which stream the check put it on.
+must_contain() {  # <variable holding the text> <its name> <text it must contain>...
+  local v="$1" name="$2"; shift 2
+  local text="${!v}" needle
   for needle in "$@"; do
     cases=$((cases + 1))
-    if grep -qF -- "$needle" <<<"$OUT"; then
+    if ! grep -qF -- "$needle" <<<"$text"; then
       failures=$((failures + 1))
-      echo "FAIL [$CASE]: the output must not mention '$needle'"; printf '%s\n' "$OUT" | sed 's/^/      | /'
+      echo "FAIL [$CASE]: $name does not mention '$needle'"; show_output
       return 1
     fi
-    echo "ok   [$CASE] (does not mention '$needle')"
+    echo "ok   [$CASE] ($name mentions it)"
   done
 }
+must_not_contain() {  # <variable holding the text> <its name> <text it must not contain>...
+  local v="$1" name="$2"; shift 2
+  local text="${!v}" needle
+  for needle in "$@"; do
+    cases=$((cases + 1))
+    if grep -qF -- "$needle" <<<"$text"; then
+      failures=$((failures + 1))
+      echo "FAIL [$CASE]: $name must not mention '$needle'"; show_output
+      return 1
+    fi
+    echo "ok   [$CASE] ($name does not mention '$needle')"
+  done
+}
+reject() { must_not_contain OUT output "$@"; }
+expect_err() { must_contain ERR stderr "$@"; }
+reject_err() { must_not_contain ERR stderr "$@"; }
 # expect_nothing_left <what>: the run left nothing in the directory it was given, or made
 expect_nothing_left() {
   cases=$((cases + 1))
@@ -324,8 +361,6 @@ CASE="behind, and the distance report prints names as they are, not as git quote
 server_head "$c7"; mkclient "$c1"; mklock "$c1"; API=ok; run_case; API=""
 expect 1 "RESULT: OUT OF SYNC" "- OdbDesignLib/protoc/naïve.proto" '- OdbDesignLib/protoc/a"b.proto' \
         '- OdbDesignLib/protoc/back\slash.proto' "- OdbDesignLib/protoc/with space.proto"
-reject '\303'
-expect 1 "RESULT: OUT OF SYNC" "- OdbDesignLib/protoc/naïve.proto" 'a"b.proto'
 reject '\303'
 
 CASE="behind, and the commit count cannot be read: the file list and the verdict are the same"
@@ -431,6 +466,13 @@ run_case
 expect 2 "cannot run: this repo has a *.proto that is neither a regular file nor a link"
 reject "RESULT: IN SYNC" "RESULT: OUT OF SYNC"
 
+CASE="a fifo below the top of the proto directory: refused, not skipped"
+server_head "$c1"; mkclient "$c1"; mklock "$c1"
+mkdir "$CLIENT/vendored/sub"; mkfifo "$CLIENT/vendored/sub/pipe.proto"
+run_case
+expect 2 "cannot run: this repo has a *.proto that is neither a regular file nor a link" "sub/pipe.proto"
+reject "RESULT: IN SYNC" "RESULT: OUT OF SYNC"
+
 CASE="a directory under the proto directory that cannot be listed: the run stops, saying so"
 server_head "$c1"; mkclient "$c1"; mklock "$c1"
 mkdir "$CLIENT/vendored/unreadable"; chmod 000 "$CLIENT/vendored/unreadable"
@@ -463,6 +505,14 @@ CASE="the same link, with the run's own directory reached through a symlink"
 NEXT_RT="$WORK/run$((runs + 1))"
 ln -sfn "$NEXT_RT/proto-sync-server/OdbDesignLib/protoc/a.proto" "$CLIENT/repo/vendored/a.proto"
 PDIR="$CLIENT/repo/vendored"; mklock "$c1"; SYMLINKED=1; run_case; SYMLINKED=""
+expect 2 "cannot run: this repo has a proto that is a link into this run's own copy of the server"
+reject "RESULT: IN SYNC" "RESULT: OUT OF SYNC"
+
+# The same link written the way a person makes one, relative to the vendored directory.
+# A refusal that compared the link's text with the clone's path would not see it.
+CASE="the same link, written relative to the vendored directory: refused"
+ln -sfn "../../../run$((runs + 1))/proto-sync-server/OdbDesignLib/protoc/a.proto" "$CLIENT/repo/vendored/a.proto"
+PDIR="$CLIENT/repo/vendored"; mklock "$c1"; run_case
 expect 2 "cannot run: this repo has a proto that is a link into this run's own copy of the server"
 reject "RESULT: IN SYNC" "RESULT: OUT OF SYNC"
 PDIR="$CLIENT/vendored"
@@ -550,9 +600,10 @@ reject "RESULT: OUT OF SYNC"
 
 CASE="a vendored file cannot be hashed: git's reason is kept, and CI gets the annotation"
 CI=1; FAILSUB="hash-object"; run_case; FAILSUB=""; CI=""
-expect 2 "cannot run: $PCLIENT/vendored/a.proto could not be hashed (git hash-object failed: stand-in git: 'hash-object' made to fail)" \
-        "::error::cannot run: $PCLIENT/vendored/a.proto could not be hashed (git hash-object failed"
-reject "RESULT: OUT OF SYNC" "RESULT: IN SYNC" "git hash-object printed nothing"
+expect 2 "::error::cannot run: $PCLIENT/vendored/a.proto could not be hashed (git hash-object failed"
+expect_err "cannot run: $PCLIENT/vendored/a.proto could not be hashed (git hash-object failed: stand-in git: 'hash-object' made to fail)"
+reject_err "RESULT: OUT OF SYNC" "RESULT: IN SYNC" "git hash-object printed nothing" "::error"
+reject "::error file="
 
 CASE="git traced on the hash calls still hashes"
 server_head "$c1"; mkclient "$c1"; mklock "$c1"; TRACE=1; run_case; TRACE=""
@@ -646,11 +697,13 @@ printf 'syntax = "proto3";\npackage a;\nmessage A { int32 n = 3; }\n' > "$CLIENT
 PDIR="$CLIENT/repo/vendored"; run_case
 expect 1 "::error file=vendored/a.proto::a.proto differs from the server's dev"
 reject "::error file=/"
+expect_err "RESULT: OUT OF SYNC" "a.proto differs from the server's dev"; reject_err "::error"
 
 CASE="in CI, the annotation path is the same through a symlinked directory"
 PDIR="$LINK/repo/vendored"; run_case
 expect 1 "::error file=vendored/a.proto::a.proto differs from the server's dev"
 reject "::error file=/"
+expect_err "RESULT: OUT OF SYNC" "a.proto differs from the server's dev"; reject_err "::error"
 PDIR="$CLIENT/repo/vendored"
 CASE="in CI, a comma or a colon in the name survives in the annotation's file property"
 server_head "$c1"; mkclient "$c1"; mkrepo "$CLIENT"
@@ -660,11 +713,13 @@ PDIR="$CLIENT/repo/vendored"; mklock "$c1"; run_case   # CI is already 1
 expect 1 "::error file=vendored/a%2Cb.proto::a,b.proto is extra here" \
         "::error file=vendored/a%3Ab.proto::a:b.proto is extra here"
 reject "::error file=vendored/a,b.proto" "::error file=vendored/a:b.proto"
-PDIR="$CLIENT/vendored"   # CI stays 1: the two cases below run in CI as well
+expect_err "RESULT: OUT OF SYNC"; reject_err "::error"
+PDIR="$CLIENT/vendored"   # CI stays 1: the case below runs in CI as well
 
 CASE="in CI, a multi-line message is one annotation command"
 server_head "$c2"; mkclient "$c2"; mklock "$c1"; run_case
-expect 1 "RESULT: OUT OF SYNC (lock file)"
+expect 1
+expect_err "RESULT: OUT OF SYNC (lock file)"; reject_err "::error"
 cases=$((cases + 1))
 if ! grep -Eq "^::error::.*%0A.*commit=${c2}\$" <<<"$OUT"; then
   failures=$((failures + 1))
@@ -764,6 +819,19 @@ if [ "$rcanary" -ne 1 ]; then
   failures=$((failures + 1))
 else
   echo "ok   [canary (reject)] (a present rejected needle is refused)"
+fi
+
+# With the streams apart, a needle on the wrong stream must fail, in both helpers.
+CASE="canary (streams)"
+OUT="on stdout only"; ERR="on stderr only"; scanary=0
+cases=$((cases + 2))   # the expectations below run in subshells, so count them here
+( expect_err "on stdout only" ) >/dev/null 2>&1 || scanary=$((scanary + 1))
+( reject_err "on stderr" ) >/dev/null 2>&1 || scanary=$((scanary + 1))
+if [ "$scanary" -ne 2 ]; then
+  echo "FAIL [canary (streams)]: a stream helper accepted a needle on the wrong stream, so the CI cases say nothing"
+  failures=$((failures + 1))
+else
+  echo "ok   [canary (streams)] (a needle on the wrong stream is refused)"
 fi
 
 echo
